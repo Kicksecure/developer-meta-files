@@ -225,7 +225,6 @@ commit_filter() {
       'manpage' \
       'lintian' \
       'fix comment' \
-      'genmkfile manpages' \
       'update comment' \
       'fix linitian warning' \
       'PEP8' \
@@ -833,7 +832,7 @@ set_batch_context_from_pwd() {
    parent_basename="${parent##*/}"
    ## XXX: hardcoded
    project_root=~/derivative-maker
-   repo_submodule_path="${pwd_abs#"$project_root"/}"
+   repo_submodule_path="${pwd_abs#"${project_root}"/}"
 
    batch_current_package_path="${pwd_abs}"
    batch_current_package_reponame="${reponame}"
@@ -1427,6 +1426,9 @@ pkg_git_remotes_add() {
 }
 
 pkg_git_check_current_branch() {
+   ## Allow callers to operate on non-master branches if requested.
+   [ "${pkg_git_branch_agnostic:-}" = "true" ] && return 0
+
    local current_branch
    current_branch="$(git branch --show-current)"
 
@@ -2156,7 +2158,7 @@ pkg_git_manpages() {
    msg='re-generate man pages (generated using "genmkfile manpages")'
    dry_run_or_run git add -- 'man'/* || true
    dry_run_or_run git add -- 'auto-generated-man-pages'/* || true
-   dry_run_or_run git commit -m "${msg}" || true
+   dry_run_or_run git commit -m "${msg}" -- 'man' 'auto-generated-man-pages' || true
    dry_run_or_run git status
    return 0
 }
@@ -2175,7 +2177,7 @@ pkg_git_debinstfile() {
    msg='add debian install file (generated using "genmkfile debinstfile")'
    printf '%s\n' "PWD: '${PWD}'"
    dry_run_or_run git add -- "debian/${batch_current_package_reponame}.install" || true
-   dry_run_or_run git commit -m "${msg}" || true
+   dry_run_or_run git commit -m "${msg}" -- "debian/${batch_current_package_reponame}.install" || true
    dry_run_or_run git status
    return 0
 }
@@ -2331,13 +2333,12 @@ ${url}" >/dev/null
 ## Generates a release announcement.
 pkg_git_packages_git_log_writer() {
    local package_header_written package_version_old package_version_new \
-      new_package commit_msg_short_list commit_hash commit_msg_short \
-      committer_person commit_msg_full credit_msg commit_msg_line \
-      commit_first_line temp_folder_path
+      new_package commit_record commit_hash commit_msg_short committer_person \
+      commit_msg_full credit_msg commit_msg_line commit_first_line \
+      temp_folder_path git_log_range
 
    if [ "${batch_func_init_done}" = 'false' ]; then
       post_run_hook_list+=( 'generate_announcement' )
-      dry_run_or_run safe-rm -f -- "${announcements_drafts_dir}/derivative-maker_giant_git_log.txt"
       dry_run_or_run safe-rm -f -- "${announcements_drafts_dir}/kicksecure_giant_git_log.txt"
       dry_run_or_run safe-rm -f -- "${announcements_drafts_dir}/whonix_giant_git_log.txt"
       batch_func_init_done='true'
@@ -2351,13 +2352,21 @@ pkg_git_packages_git_log_writer() {
 
    if [ "${batch_current_package_reponame}" != 'derivative-maker' ]; then
       pushd -- .. >/dev/null
-      ## Use refs/tags/ to avoid name collision with same-named branches.
-      if package_version_old="$(git rev-parse "refs/tags/${derivative_version_old_main}:${temp_folder_path}")" ; then
+      ## If a package was added after or removed before a new release tag,
+      ## skip it.
+      ##
+      ## TODO: Don't we want to keep removed packages so we can record that
+      ## they have been removed in a new release?
+      if ! package_version_new="$(git rev-parse "refs/tags/${derivative_version_new_main}:${temp_folder_path}" 2>/dev/null)" ; then
+         popd >/dev/null
+         true "${batch_current_package_reponame}: not in refs/tags/${derivative_version_new_main}; skipping"
+         return 0
+      fi
+      if package_version_old="$(git rev-parse "refs/tags/${derivative_version_old_main}:${temp_folder_path}" 2>/dev/null)" ; then
          new_package='false'
       else
          new_package='true'
       fi
-      package_version_new="$(git rev-parse "refs/tags/${derivative_version_new_main}:${temp_folder_path}")"
       popd >/dev/null
    else
       new_package='false'
@@ -2369,21 +2378,22 @@ pkg_git_packages_git_log_writer() {
       if [ "${package_version_old}" = "${package_version_new}" ]; then
          true "skipping because package_version_old = package_version_new"
          return 0
-      else
-         commit_msg_short_list="$(git --no-pager log --pretty='%H %s' "${package_version_old}..${package_version_new}")"
       fi
+      git_log_range="${package_version_old}..${package_version_new}"
    else
-      commit_msg_short_list="$(git --no-pager log --pretty='%H %s')"
-   fi
-
-   if [ "${commit_msg_short_list}" = "" ]; then
-      true "${batch_current_package_reponame}: commit_msg_short_list empty?"
-      exit 1
+      git_log_range="${package_version_new}"
    fi
 
    package_header_written='false'
 
-   while read -r commit_hash commit_msg_short ; do
+   while IFS= read -r -d '' commit_record; do
+      commit_hash="${commit_record%%$'\n'*}"
+      commit_record="${commit_record#*$'\n'}"
+      committer_person="${commit_record%%$'\n'*}"
+      commit_record="${commit_record#*$'\n'}"
+      commit_msg_short="${commit_record%%$'\n'*}"
+      commit_msg_full="${commit_record#*$'\n'}"
+
       if [ "${commit_msg_short}" = "" ]; then
          true "${batch_current_package_reponame}: commit_hash: ${commit_hash} | commit_msg_short empty"
          continue
@@ -2394,8 +2404,6 @@ pkg_git_packages_git_log_writer() {
       fi
       true "OK: ${commit_msg_short}"
 
-      committer_person="$(git log --format='%an' -n 1 "${commit_hash}")"
-      commit_msg_full="$(git log --format='%B' -n 1 "${commit_hash}")"
       ## Strip trailing whitespace from every line, then delete the lines that
       ## are left blank. Also strip AI-assistant commit trailers
       ## ("Co-Authored-By:", "Claude-Session:" and the "Generated with
@@ -2457,11 +2465,14 @@ pkg_git_packages_git_log_writer() {
             dry_run_or_run append "${batch_current_package_changelog}" "    ${commit_msg_line}" >/dev/null
          fi
       done <<< "${commit_msg_full}"
-   done <<< "${commit_msg_short_list}"
+   done < <(git --no-pager -c log.showSignature=false log -z \
+      --pretty=tformat:'%H%n%an%n%s%n%B' "${git_log_range}")
 
    if [ "${package_header_written}" = 'true' ]; then
       ## Add newline but only if there were actually changelog lines.
       dry_run_or_run append "${batch_current_package_changelog}" "" >/dev/null
+   else
+      true "${batch_current_package_reponame}: no commits in range; skipping"
    fi
 
    return 0
@@ -2765,6 +2776,11 @@ pkg_need_version_bump_and_pkg_build_and_reprepro_add() {
    #   return 0
    #fi
 
+   ## Regenerate manpages and install files before checking for changes to
+   ## catch accidents.
+   pkg_git_manpages
+   pkg_git_debinstfile
+
    ## sets: batch_current_package_needs_version_bump
    pkg_need_version_bump_show
 
@@ -2774,8 +2790,6 @@ pkg_need_version_bump_and_pkg_build_and_reprepro_add() {
 
    true "INFO: ${FUNCNAME[0]}: needs version bump: ${batch_current_package_reponame}"
 
-   pkg_git_manpages
-   pkg_git_debinstfile
    ## TODO
    #pkg_readme_creator_do
    #pkg_readme_creator_commit
@@ -2891,11 +2905,7 @@ wait_for_git_processes() {
 generate_announcement() {
    local changelog_file derivative_name project_name project_website temp \
       derivative_version_new_main_short release_type_long end_text \
-      header_text
-
-   ## TODO: Should this dynamically change depending on the project? Also,
-   ## should it be inserted into the announcement automatically?
-   changelog_file="${announcements_drafts_dir}/kicksecure_giant_git_log.txt"
+      header_text announce_target announce_tmp announce_pre announce_post
 
    for derivative_name in "${derivative_name_list[@]}"; do
       if [ "${derivative_name}" = 'kicksecure' ]; then
@@ -2905,6 +2915,8 @@ generate_announcement() {
          project_name='Whonix'
          project_website='whonix.org'
       fi
+
+      changelog_file="${announcements_drafts_dir}/${derivative_name}_giant_git_log.txt"
 
       temp="${derivative_version_new_main}"
       temp="$(str_replace "-developers-only" "" <<< "${temp}")"
@@ -2933,7 +2945,8 @@ https://www.${project_website}/wiki/Download
          error "invalid derivative_release_type!"
       fi
 
-      dry_run_or_run overwrite "${announcements_drafts_dir}/${project_name}.txt" "\
+      announce_target="${announcements_drafts_dir}/${project_name}.txt"
+      announce_pre="\
 ${project_name} ${derivative_version_new_main_short} - ${release_type_long}!
 
 ${header_text}
@@ -2964,11 +2977,8 @@ https://www.${project_website}/wiki/Contribute
 
 # Major Changes
 
-TODO
-
-${changelog_file}
-
-----
+TODO"
+      announce_post="----
 
 # Full difference of all changes
 
@@ -2976,8 +2986,21 @@ ${changelog_file}
 
 ----
 
-${end_text}
-" >/dev/null
+${end_text}"
+
+      ## Can't use 'overwrite' for this as it requires its whole input to be
+      ## given in one argument and the text may exceed the kernel's argument
+      ## length limit.
+      if [ "${batch_meta_dry_run}" = 'true' ]; then
+         log notice "[DRY-RUN] ${batch_current_package_reponame:-}: would write announcement ${announce_target}" >&2
+      else
+         announce_tmp="$(mktemp)"
+         cat <(printf '%s\n' "${announce_pre}" '') \
+            "${changelog_file}" \
+            <(printf '%s\n' '' "${announce_post}") \
+            > "${announce_tmp}"
+         mv -f -- "${announce_tmp}" "${announce_target}"
+      fi
    done
 }
 
@@ -3102,7 +3125,7 @@ parse_args() {
 }
 
 main() {
-   local post_run_hook repo_path
+   local post_run_hook repo_path tag_ref
 
    parse_args "$@"
    batch_meta_dry_run="${parsed_dry_run}"
@@ -3141,6 +3164,14 @@ main() {
       }
       cd -- "${repo_path}"
    fi
+
+   ## Sanity-check the old and new version tag names
+   for tag_ref in "${derivative_version_old_main}" "${derivative_version_new_main}"; do
+      if ! git rev-parse --quiet --verify "refs/tags/${tag_ref}^{commit}" >/dev/null 2>&1; then
+         printf '%s\n' "${red}${bold}FATAL ERROR:${reset} release tag 'refs/tags/${tag_ref}' does not resolve to a commit (check derivative_version_old_main / derivative_version_new_main)." >&2
+         exit 1
+      fi
+   done
 
    if [ "${parsed_mode}" = 'no-batch' ]; then
       set_batch_context_from_pwd
