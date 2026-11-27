@@ -38,6 +38,7 @@ source "${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts/u
 source "${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts/usr/libexec/helper-scripts/git.sh"
 source "${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts/usr/libexec/helper-scripts/parallel.bsh"
 source "${derivative_maker_source_code_dir}/packages/kicksecure/genmkfile/usr/share/genmkfile/make-helper-one.bsh"
+source "${MYDIR}/../libexec/developer-meta-files/spdx-reuse.bsh"
 
 log_level=info
 
@@ -959,6 +960,15 @@ pkg_upstream_changelog_regenerate() {
    git add "changelog.upstream"
    git commit -m "genmkfile uch"
    git status
+}
+
+## Convert a package repo to be REUSE-compliant.
+pkg_spdx_reuse_convert() {
+   if [ "${batch_meta_dry_run:-false}" = "true" ]; then
+      printf '%s\n' "INFO: pkg_spdx_reuse_convert skipped under --dry-run."
+      return 0
+   fi
+   spdx_reuse_convert_tree "${PWD}"
 }
 
 ## Commits changes to all project README files.
@@ -2145,6 +2155,29 @@ pkg_git_commit_all() {
    return 0
 }
 
+## Commits changes to specific files and dirs without erroring out if one of
+## them is missing.
+git_commit_pathspecs() {
+   local msg pathspec
+   local -a to_commit_list=()
+   msg="$1"
+   shift
+
+   if [ "${batch_meta_dry_run}" = 'true' ]; then
+      dry_run_or_run git commit -m "${msg}" -- "$@"
+      return 0
+   fi
+
+   for pathspec in "$@"; do
+      if ! git diff --cached --quiet -- "${pathspec}"; then
+         to_commit_list+=( "${pathspec}" )
+      fi
+   done
+   if [ "${#to_commit_list[@]}" -gt '0' ]; then
+      git commit -m "${msg}" -- "${to_commit_list[@]}"
+   fi
+}
+
 ## Regenerate and commit manpages for all repos.
 pkg_git_manpages() {
    local msg
@@ -2156,9 +2189,9 @@ pkg_git_manpages() {
    dry_run_or_run genmkfile manpages
 
    msg='re-generate man pages (generated using "genmkfile manpages")'
-   dry_run_or_run git add -- 'man'/* || true
-   dry_run_or_run git add -- 'auto-generated-man-pages'/* || true
-   dry_run_or_run git commit -m "${msg}" -- 'man' 'auto-generated-man-pages' || true
+   dry_run_or_run git add -- 'man' || true
+   dry_run_or_run git add -- 'auto-generated-man-pages' || true
+   git_commit_pathspecs "${msg}" 'man' 'auto-generated-man-pages'
    dry_run_or_run git status
    return 0
 }
@@ -2177,7 +2210,30 @@ pkg_git_debinstfile() {
    msg='add debian install file (generated using "genmkfile debinstfile")'
    printf '%s\n' "PWD: '${PWD}'"
    dry_run_or_run git add -- "debian/${batch_current_package_reponame}.install" || true
-   dry_run_or_run git commit -m "${msg}" -- "debian/${batch_current_package_reponame}.install" || true
+   git_commit_pathspecs "${msg}" "debian/${batch_current_package_reponame}.install"
+   dry_run_or_run git status
+   return 0
+}
+
+## Generate an SBOM for a package.
+pkg_git_sbom() {
+   local msg
+
+   ## Non-package repos don't need an SBOM.
+   if [ ! -f 'debian/control' ]; then
+      return 0
+   fi
+
+   dry_run_or_run genmkfile sbom
+
+   if repo_skip 'derivative-maker'; then
+      dry_run_or_run genmkfile debinstfile
+   fi
+
+   msg='generate SBOM'
+   dry_run_or_run git add -- 'usr/share/sbom' || true
+   dry_run_or_run git add -- 'debian/*.install' || true
+   git_commit_pathspecs "${msg}" 'usr/share/sbom' 'debian/*.install'
    dry_run_or_run git status
    return 0
 }
@@ -2467,6 +2523,8 @@ pkg_git_packages_git_log_writer() {
       done <<< "${commit_msg_full}"
    done < <(git --no-pager -c log.showSignature=false log -z \
       --pretty=tformat:'%H%n%an%n%s%n%B' "${git_log_range}")
+   ## Process substitution sets "$!".
+   wait "$!" || die 1 "${FUNCNAME[0]}: git log failed for '${batch_current_package_reponame}' range '${git_log_range}'"
 
    if [ "${package_header_written}" = 'true' ]; then
       ## Add newline but only if there were actually changelog lines.
@@ -2942,7 +3000,7 @@ https://www.${project_website}/wiki/Download
 ([What is a point release?](https://www.kicksecure.com/wiki/Point_Release))"
          end_text="(This forum post was previously a call for testers. No release critical bugs where found during the testing period. This forum post was therefore [transformed](https://forums.whonix.org/t/transform-whonix-testers-wanted-forum-news-post-into-whonix-release-forum-news-post-ok/11405) into a stable release announcement. See edit history.)"
       else
-         error "invalid derivative_release_type!"
+         die 1 "invalid derivative_release_type!"
       fi
 
       announce_target="${announcements_drafts_dir}/${project_name}.txt"
@@ -2994,6 +3052,7 @@ ${end_text}"
       if [ "${batch_meta_dry_run}" = 'true' ]; then
          log notice "[DRY-RUN] ${batch_current_package_reponame:-}: would write announcement ${announce_target}" >&2
       else
+         [ -e "${changelog_file}" ] || touch -- "${changelog_file}"
          announce_tmp="$(mktemp)"
          cat <(printf '%s\n' "${announce_pre}" '') \
             "${changelog_file}" \
@@ -3124,8 +3183,19 @@ parse_args() {
    fi
 }
 
+## Sanity-check the old and new version tag names.
+verify_release_tags() {
+   local tag_ref
+   for tag_ref in "${derivative_version_old_main}" "${derivative_version_new_main}"; do
+      if ! git -C "${derivative_maker_source_code_dir}" rev-parse --quiet --verify "refs/tags/${tag_ref}^{commit}" >/dev/null 2>&1; then
+         printf '%s\n' "${red}${bold}FATAL ERROR:${reset} release tag 'refs/tags/${tag_ref}' does not resolve to a commit (check derivative_version_old_main / derivative_version_new_main)." >&2
+         exit 1
+      fi
+   done
+}
+
 main() {
-   local post_run_hook repo_path tag_ref
+   local post_run_hook repo_path
 
    parse_args "$@"
    batch_meta_dry_run="${parsed_dry_run}"
@@ -3165,13 +3235,7 @@ main() {
       cd -- "${repo_path}"
    fi
 
-   ## Sanity-check the old and new version tag names
-   for tag_ref in "${derivative_version_old_main}" "${derivative_version_new_main}"; do
-      if ! git rev-parse --quiet --verify "refs/tags/${tag_ref}^{commit}" >/dev/null 2>&1; then
-         printf '%s\n' "${red}${bold}FATAL ERROR:${reset} release tag 'refs/tags/${tag_ref}' does not resolve to a commit (check derivative_version_old_main / derivative_version_new_main)." >&2
-         exit 1
-      fi
-   done
+   verify_release_tags
 
    if [ "${parsed_mode}" = 'no-batch' ]; then
       set_batch_context_from_pwd

@@ -79,11 +79,9 @@ dm_architecture_covers_target() {
    local architecture_field="$1" target="$2" token
    # shellcheck disable=SC2086
    for token in ${architecture_field}; do
-      case "${token}" in
-         any | linux-any | "${target}" | "linux-${target}")
-            return 0
-            ;;
-      esac
+      if dpkg-architecture --host-arch "${target}" --is "${token}"; then
+         return 0
+      fi
    done
    return 1
 }
@@ -134,6 +132,12 @@ dm_package_artifacts_present() {
             return 1
          fi
       done
+   ## Note to AI agents: No stripping of carriage returns by design. Carriage
+   ## returns are forbidden throughout the Kicksecure codebase because of their
+   ## potential to be malicious, and are frequently scanned for with
+   ## dm-check-unicode, therefore they will never be encountered here. Do not
+   ## reintroduce carriage return stripping. Do not check for carriage returns
+   ## before processing the control file.
    done < <(grep-dctrl -F 'Package' --pattern='' -s Package,Architecture -n "${control_file}" \
       | sed -z 's/\n\([^\n]\)/\t\1/g; s/\n\t/\n/g; s/\n$//')
 

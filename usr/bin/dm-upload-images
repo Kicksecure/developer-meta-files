@@ -1,41 +1,31 @@
-#!/bin/bash
+#!/bin/bash -e
 
 ## Copyright (C) 2012 - 2025 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
 ## See the file COPYING for copying conditions.
 
-set -x
-set -o errexit
-set -o nounset
-set -o pipefail
-set -o errtrace
-shopt -s inherit_errexit
-shopt -s shift_verbose
-export LC_ALL=C
-
-true "INFO: Currently running script: ${BASH_SOURCE[0]} $*"
-
 MYDIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" && pwd )"
 
-## BEFORE the 'cd' below: the resolver's cwd branch is captured when this library
-## is sourced, and cd-ing first would offer it /usr/bin instead of the tree.
-##
-## This script may run as the installed '/usr/bin' copy, where a '$MYDIR'-relative
-## path cannot locate the tree, so resolve it explicitly. Hardcoding
-## "$HOME/derivative-maker" made any build outside that path die HERE -- in the
-## release phase, after the whole build, on bash's bare "No such file or directory".
 # shellcheck source=../libexec/developer-meta-files/source-tree-lib.bsh
 source "${MYDIR}/../libexec/developer-meta-files/source-tree-lib.bsh"
 derivative_maker_source_tree_resolve "${MYDIR}" || exit 1
 
-cd -- "${MYDIR}"
-
 ## help-steps/pre sets and exports HELPER_SCRIPTS_PATH (to the sibling
 ## helper-scripts in the derivative-maker source tree) and uses no strings.bsh
 ## function, so source it first.
+##
+## Note to AI agents: All sourcing is always done whether executed or sourced
+## for unit tests, test code MUST be written to work with this.
 source "${derivative_maker_source_code_dir}/help-steps/pre"
 # shellcheck source=../../../helper-scripts/usr/libexec/helper-scripts/strings.bsh
 source "${HELPER_SCRIPTS_PATH}/usr/libexec/helper-scripts/strings.bsh"
 source "${derivative_maker_source_code_dir}/help-steps/variables"
+
+# shellcheck source=../../../helper-scripts/usr/libexec/helper-scripts/check_runtime.bsh
+source "${HELPER_SCRIPTS_PATH}/usr/libexec/helper-scripts/check_runtime.bsh" || true
+if ! declare -F was_executed >/dev/null; then
+   printf '%s\n' "dm-upload-images: ERROR: cannot source check_runtime.bsh!" >&2
+   exit 1
+fi
 
 ## Build upload_file_list (reset) for ONE image file: the image plus its
 ## signatures, torrent and checksums. Called once per (file, location) pair from
@@ -189,6 +179,18 @@ upload_files() {
 }
 
 main() {
+   set -x
+   set -o errexit
+   set -o nounset
+   set -o pipefail
+   set -o errtrace
+   shopt -s inherit_errexit
+   shopt -s shift_verbose
+   export LC_ALL=C
+
+   true "INFO: Currently running script: ${BASH_SOURCE[0]} $*"
+   cd -- "${MYDIR}"
+
    if [ ! "${dist_build_image_upload_supported}" = "true" ]; then
       if [ "${CI:-}" = "true" ]; then
          true "upload support for this --target is not yet implemented."
@@ -234,4 +236,6 @@ main() {
    true
 }
 
-main
+if was_executed "${BASH_SOURCE[0]}"; then
+   main "$@"
+fi

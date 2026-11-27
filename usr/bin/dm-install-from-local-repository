@@ -20,24 +20,26 @@ true "INFO: Currently running script: ${BASH_SOURCE[0]} $*"
 
 MYDIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" && pwd )"
 cd -- "${MYDIR}"
+dmf_libexec_dir="${MYDIR}/../libexec/developer-meta-files"
 
-## XXX: hardcoded path
-source "${HOME}/derivative-maker/help-steps/pre"
-source "${HOME}/derivative-maker/help-steps/variables"
+# shellcheck source=../libexec/developer-meta-files/source-tree-lib.bsh
+source "${dmf_libexec_dir}/source-tree-lib.bsh"
+derivative_maker_source_tree_resolve "${MYDIR}" || exit 1
+
+source "${derivative_maker_source_code_dir}/help-steps/pre"
+source "${derivative_maker_source_code_dir}/help-steps/variables"
 
 main() {
    trap "exception_handler_unchroot_unmount" ERR INT TERM
 
-   ## Fail fast, before any apt work: when 'pkg' is not overridden the meta-package
-   ## name is derived from the qubes axis below, and 'dist_build_qubes' is an
-   ## operator-supplied toggle that nothing in the build sets.
+   ## dist_build_qubes must be set if pkg isn't.
    if [ "${pkg:-}" = "" ]; then
       case "${dist_build_qubes:-}" in
          true|false)
             true
             ;;
          *)
-            error "${BASH_SOURCE[0]}: dist_build_qubes must be set to 'true' or 'false' (got: '${dist_build_qubes:-}', empty means unset). It selects the qubes vs nonqubes meta-package. Export it, or pass an explicit 'pkg'. Please report this bug if unexpected!"
+            error "${BASH_SOURCE[0]}: dist_build_qubes is '${dist_build_qubes:-}', not 'true' or 'false', and 'pkg' is empty or unset!"
             ;;
       esac
    fi
@@ -50,16 +52,16 @@ main() {
    fi
 
    ## This file doesn't include Whonix's APT repository.
-   cp -- "${source_code_folder_dist}/packages/anon-apt-sources-list/etc/apt/sources.list.d/debian.sources" "${CHROOT_FOLDER}/etc/apt/sources.list.d/debian.sources"
-   chmod o+r -- "${CHROOT_FOLDER}/etc/apt/sources.list.d/debian.sources"
+   ${SUDO_TO_ROOT} cp -- "${source_code_folder_dist}/packages/kicksecure/anon-apt-sources-list/etc/apt/sources.list.d/debian.sources" "${CHROOT_FOLDER}/etc/apt/sources.list.d/debian.sources"
+   ${SUDO_TO_ROOT} chmod o+r -- "${CHROOT_FOLDER}/etc/apt/sources.list.d/debian.sources"
 
-   "${dist_source_help_steps_folder}/create-local-temp-apt-repo" "$@"
+   "${dist_source_help_steps_folder}/create-local-apt-repo" "$@"
 
    ## Reading local repository containing Whonix's packages.
    chroot_run apt-get "${DIST_APTGETOPT[@]}" ${apt_sourcelist_empty} ${apt_sourceparts} -o APT::Get::List-Cleanup="0" update
 
    if [ "${pkg:-}" = "" ]; then
-      ## Compose the canonical meta-package name from the flavor and qubes-ness:
+      ## Install the appropriate metapackage for the current build.
       ##   whonix-<gateway|workstation>-<qubes|nonqubes>-<cli|gui-lxqt>.
       local whonix_role whonix_ui whonix_virt
       case "${dist_build_flavor}" in
@@ -104,7 +106,7 @@ main() {
 
    #chroot_run apt-get "${DIST_APTGETOPT[@]}" $apt_sourcelist_empty $apt_sourceparts -f install
 
-   "${dist_source_help_steps_folder}/remove-local-temp-apt-repo" "$@"
+   "${dist_source_help_steps_folder}/remove-local-apt-repo" "$@"
 
    ## Forget about local repository containing Whonix's packages.
    chroot_run apt-get --no-download --list-cleanup update

@@ -1,0 +1,261 @@
+#!/bin/bash
+
+## SPDX-FileCopyrightText: ENCRYPTED SUPPORT LLC <adrelanos@kicksecure.com>
+## SPDX-License-Identifier: AGPL-3.0-or-later
+
+## AI-Assisted
+
+## Helpers to make Kicksecure package source trees REUSE-compliant.
+
+## style-ok: no-strict -- sourced library.
+
+spdx_reuse_license_id="AGPL-3.0-or-later"
+spdx_reuse_holder="ENCRYPTED SUPPORT LLC"
+
+## Determine email for copyright header from package path.
+spdx_reuse_email_for_path() {
+   local path="${1}"
+   case "${path}" in
+      */packages/whonix/* | */packages/whonix)
+         printf '%s\n' "adrelanos@whonix.org"
+         ;;
+      *)
+         printf '%s\n' "adrelanos@kicksecure.com"
+         ;;
+   esac
+}
+
+## Detect if a file likely has an SPDX copyright header already.
+spdx_reuse_has_spdx() {
+   grep --quiet -F -- 'SPDX-FileCopyrightText:' "${1}" 2>/dev/null
+}
+
+## Detect if a file likely has a legacy copyright header.
+spdx_reuse_file_has_kicksecure_header() {
+   grep --quiet -F -- 'See the file COPYING for copying conditions.' "${1}" 2>/dev/null
+}
+
+## Echo a string with leading year information stripped.
+## "2012 - 2025 troubadour <x>" -> "troubadour <x>".
+spdx_reuse_strip_leading_years() {
+   local val
+   val="${1}"
+   while [ -n "${val}" ]; do
+      case "${val}" in
+         [0-9]* | ' '* | '-'*)
+            val="${val#?}"
+            ;;
+         *)
+            break
+            ;;
+      esac
+   done
+   printf '%s\n' "${val}"
+}
+
+## Rewrite a file's legacy Kicksecure headers in-place.
+spdx_reuse_convert_file() {
+   local file email
+   file="${1}"
+   email="${2}"
+   ## Fix email.
+   str_replace "adrelanos@riseup.net" "${email}" "${file}"
+   str_replace "adrelanos@whonix.org" "${email}" "${file}"
+   str_replace "adrelanos@kicksecure.com" "${email}" "${file}"
+   ## Normalize copyright end years so later stripping works.
+   str_replace "- 2025 ${spdx_reuse_holder}" "- 2026 ${spdx_reuse_holder}" "${file}"
+   ## Strip copyright years.
+   str_replace "2012 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2013 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2014 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2015 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2016 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2017 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2018 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2019 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2020 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2021 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2022 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2023 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2024 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2025 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   str_replace "2026 - 2026 ${spdx_reuse_holder}" "${spdx_reuse_holder}" "${file}"
+   ## Legacy header markers -> SPDX tags.
+   str_replace "Copyright (C) " "SPDX-FileCopyrightText: " "${file}"
+   str_replace "See the file COPYING for copying conditions." \
+      "SPDX-License-Identifier: ${spdx_reuse_license_id}" "${file}"
+}
+
+## Determine if a file likely cannot be annotated directly.
+spdx_reuse_is_uncommentable_data() {
+   local file base ext first
+   file="${1}"
+   base="${file##*/}"
+   ext=""
+   case "${base}" in
+      *.*)
+         ext="${base##*.}"
+         ;;
+   esac
+   case "${ext}" in
+      txt | png | jpg | jpeg | gif | ico | pdf | gz | xz | zst | deb | bin | dat | gpg)
+         return 0
+         ;;
+   esac
+   ## Report some extensionless files as always annotate-able.
+   case "${base}" in
+      Makefile | Dockerfile)
+         return 1
+         ;;
+   esac
+   ## Report other extensionless files as annotate-able if they contain
+   ## a shebang.
+   if [ -z "${ext}" ]; then
+      IFS= read -r first < "${file}" 2>/dev/null || first=""
+      case "${first}" in
+         '#!'*)
+            return 1
+            ;;
+         *)
+            return 0
+            ;;
+      esac
+   fi
+   return 1
+}
+
+## Drops years and normalizes the company email in debian/copyright
+## 'Copyright:' fields.
+spdx_reuse_fix_dep5_copyright() {
+   local file email tmp line marker rest
+   file="${1}"
+   email="${2}"
+   marker="Copyright: "
+   [ -f "${file}" ] || return 0
+   tmp="$(mktemp)"
+   while IFS= read -r line || [ -n "${line}" ]; do
+      case "${line}" in
+         "${marker}"*"${spdx_reuse_holder}"*)
+            printf '%s\n' "${marker}${spdx_reuse_holder} <${email}>"
+            ;;
+         "${marker}"*)
+            rest="${line#"${marker}"}"
+            rest="$(spdx_reuse_strip_leading_years "${rest}")"
+            printf '%s\n' "${marker}${rest}"
+            ;;
+         *)
+            printf '%s\n' "${line}"
+            ;;
+      esac
+   done < "${file}" > "${tmp}"
+   cat -- "${tmp}" > "${file}"
+   safe-rm --force -- "${tmp}"
+}
+
+## Write REUSE.toml to cover uncommentable files.
+spdx_reuse_generate_toml() {
+   local dir email extra p
+   dir="${1}"
+   email="${2}"
+   shift 2
+   extra=("${@}")
+   {
+      printf '%s\n' \
+         'version = 1' \
+         '' \
+         '[[annotations]]' \
+         'path = [' \
+         '  "COPYING",' \
+         '  "LICENSES/**",' \
+         '  "debian/**",' \
+         '  "auto-generated-man-pages/**",'
+      for p in "${extra[@]}"; do
+         [ -n "${p}" ] || continue
+         p="${p//\\/\\\\}"
+         p="${p//\"/\\\"}"
+         printf '%s\n' "  \"${p}\","
+      done
+      printf '%s\n' \
+         ']' \
+         'precedence = "closest"' \
+         "SPDX-FileCopyrightText = \"${spdx_reuse_holder} <${email}>\"" \
+         "SPDX-License-Identifier = \"${spdx_reuse_license_id}\""
+   } > "${dir}/REUSE.toml"
+}
+
+## Convert a whole package tree.
+spdx_reuse_convert_tree() {
+   local dir email file real extra=() files=() missing_header_count=0
+   dir="${1}"
+   if [ ! -d "${dir}" ]; then
+      printf '%s\n' "ERROR: not a directory: ${dir}" >&2
+      return 1
+   fi
+   real="$(cd -- "${dir}" && pwd -P)" || return 1
+   email="$(spdx_reuse_email_for_path "${real}")"
+
+   while IFS= read -r -d '' file; do
+      files+=("${file}")
+   done < <(git -C "${dir}" ls-files -z)
+   if [ "${#files[@]}" -eq 0 ]; then
+      printf '%s\n' "ERROR: no tracked files under ${dir} (not a git checkout?)" >&2
+      return 1
+   fi
+
+   ## Rewrite existing Kicksecure headers. Skip symlinks so we don't write
+   ## outside of the repo.
+   for file in "${files[@]}"; do
+      [ -L "${dir}/${file}" ] && continue
+      ## Skip files that quote things the converter would rewrite.
+      case "${file}" in
+         COPYING | \
+         usr/libexec/developer-meta-files/spdx-reuse.bsh)
+            continue
+            ;;
+      esac
+      if spdx_reuse_file_has_kicksecure_header "${dir}/${file}"; then
+         spdx_reuse_convert_file "${dir}/${file}" "${email}"
+      fi
+   done
+
+   ## Find annotate-able files without a proper header and report them. Also
+   ## prepare to list uncommentable files and symlinks in REUSE.toml.
+   for file in "${files[@]}"; do
+      if [ -L "${dir}/${file}" ]; then
+         extra+=("${file}")
+         continue
+      fi
+      case "${file}" in
+         COPYING | REUSE.toml | \
+         usr/libexec/developer-meta-files/spdx-reuse.bsh)
+            continue
+            ;;
+         LICENSES/* | debian/* | auto-generated-man-pages/*)
+            continue
+            ;;
+      esac
+      spdx_reuse_has_spdx "${dir}/${file}" && continue
+      spdx_reuse_is_uncommentable_data "${dir}/${file}" && {
+         extra+=("${file}")
+         continue
+      }
+      printf '%s\n' "SPDX header MISSING (add one manually): ${file}" >&2
+      missing_header_count=$((missing_header_count + 1))
+   done
+   if [ "${missing_header_count}" -gt 0 ]; then
+      printf '%s\n' "${missing_header_count} file(s) need a per-file SPDX header added by hand; 'reuse lint' will flag them until then." >&2
+   fi
+
+   ## Fix up debian/copyright.
+   spdx_reuse_fix_dep5_copyright "${dir}/debian/copyright" "${email}"
+
+   ## Write REUSE.toml.
+   spdx_reuse_generate_toml "${dir}" "${email}" "${extra[@]}"
+
+   ## Download license text if needed.
+   if [ ! -f "${dir}/LICENSES/${spdx_reuse_license_id}.txt" ]; then
+      ( cd -- "${dir}" && reuse download "${spdx_reuse_license_id}" )
+   fi
+
+   ( cd -- "${dir}" && reuse lint )
+}

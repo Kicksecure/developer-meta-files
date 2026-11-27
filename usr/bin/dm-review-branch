@@ -44,11 +44,15 @@ for review_opt in "${review_opts[@]}"; do
    if [[ "${review_opt}" != -* ]]; then
       die 2 "forwarded argument '${review_opt}' must be a git-diff option in attached-value form (e.g. --opt=value)."
    fi
+   ## Reject options that suppress or redirect the diff.
+   case "${review_opt%%=*}" in
+      -s | --no-patch | --quiet | --name-only | --name-status \
+         | --stat | --numstat | --shortstat | --check | -o | --output \
+         | --no-ext-diff | --diff-filter)
+         die 2 "option '${review_opt}' suppresses or redirects the diff, rejecting."
+         ;;
+   esac
 done
-
-## REMINDER: Undesirable behavior can still be triggered with some options, but
-## this is considered out-of-scope at the moment. We might add an option
-## whitelist later.
 
 ## Allow both ranges ('..') and merge-base ranges ('...').
 if [[ "${review_spec}" == *...* ]]; then
