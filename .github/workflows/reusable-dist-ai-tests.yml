@@ -381,4 +381,12 @@ jobs:
           persist-credentials: false
 
       - name: Run userns-marked tests (bare runner, apparmor sysctl relaxed)
-        run: dist-ai/ci/dist-ai-userns-lane.sh
+        ## A dist-ai ref predating the lane (master before this lands, or an old
+        ## pinned dist-ai-ref) ships neither the script nor any userns-marked test,
+        ## so its absence is a clean no-op, not a 127.
+        run: |
+          if [ -x dist-ai/ci/dist-ai-userns-lane.sh ]; then
+            dist-ai/ci/dist-ai-userns-lane.sh
+          else
+            echo "dist-ai ref lacks ci/dist-ai-userns-lane.sh (predates the lane); skipping."
+          fi
