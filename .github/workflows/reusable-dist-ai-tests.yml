@@ -102,9 +102,12 @@ jobs:
       ## NOT seccomp=unconfined: SYS_ADMIN already allowlists unshare in Docker's
       ## default seccomp, and the GHA runner's bwrap/userns block is the kernel's
       ## apparmor_restrict_unprivileged_userns LSM (seccomp cannot touch it), so it
-      ## would only add escape surface for no benefit. bwrap/userns suites are
-      ## CI-infra-impossible here and SkipTest. (A sandbox-docker repro that showed
-      ## seccomp unblocking pivot_root does NOT reflect the GHA runner's LSM.)
+      ## would only add escape surface for no benefit. The GHA host blocks
+      ## UNPRIVILEGED userns (this suite runs as uid != 0) and the container cannot
+      ## clear that host sysctl -- so userns-marked pytest tests SKIP here and run
+      ## in the dedicated 'userns-tests' bare-runner job below, which relaxes it.
+      ## bwrap shell suites that need it remain SkipTest for now. (A sandbox-docker
+      ## repro that showed seccomp unblocking pivot_root does NOT reflect the LSM.)
       ##
       ## Scope: the fork-PR guard below means only same-repo code reaches
       ## this job, so no untrusted contributor payload runs with it.
@@ -346,3 +349,36 @@ jobs:
             --row "outcome=${JOB_STATUS}" \
             --row "component=${COMPONENT}" \
             --row "categories=${CATEGORIES}"
+
+  userns-tests:
+    name: userns tests (bare runner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    ## Unprivileged user namespaces: the hardened dist-ai container runs the suite
+    ## as uid != 0, and the GHA host's apparmor_restrict_unprivileged_userns LSM
+    ## blocks unprivileged userns -- a host sysctl the container cannot clear. So
+    ## userns-marked tests (pytest -m userns) run HERE on the bare runner, which
+    ## CAN relax that sysctl. dist-ai/ci/dist-ai-userns-lane.sh owns the logic;
+    ## this job is a thin caller (a component with no userns test is a no-op).
+    ## Same owner + fork-PR guard as the container job.
+    if: >-
+      vars.CI_ENABLED_ORG_AI_ASSISTED == 'true'
+      && (github.event.pull_request.head.repo.full_name == github.repository || !startsWith(github.event_name, 'pull_request'))
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve dist-ai ref (companion branch, else master)
+        id: resolve_dist_ai
+        if: inputs.dist-ai-ref == ''
+        uses: org-ai-assisted/developer-meta-files/.github/actions/resolve-companion-ref@master
+
+      - name: Checkout dist-ai (test suites)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: org-ai-assisted/dist-ai
+          ref: ${{ inputs.dist-ai-ref || steps.resolve_dist_ai.outputs.ref }}
+          path: dist-ai
+          persist-credentials: false
+
+      - name: Run userns-marked tests (bare runner, apparmor sysctl relaxed)
+        run: dist-ai/ci/dist-ai-userns-lane.sh
