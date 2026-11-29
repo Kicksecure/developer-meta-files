@@ -202,6 +202,18 @@ else
    true "INFO: No trailing whitespace issues found, everything is OK."
 fi
 
+## True when the file holds a NUL byte, i.e. binary content. The missing-newline
+## check below uses grep --null-data, which defeats grep's own --binary-files (see
+## the note there), so a binary file with no trailing newline -- e.g. a build-cache
+## __pycache__/*.pyc left in the tree -- is otherwise falsely flagged. A
+## newline-at-EOF check is text-only. A NUL cannot be a bash argument, so count the
+## file's NUL bytes (keep only NULs, then measure) rather than match one.
+is_binary_file() {
+   local nul_bytes
+   nul_bytes="$( LC_ALL=C tr --delete --complement '\000' < "$1" | wc --bytes )"
+   [ "${nul_bytes}" -gt 0 ]
+}
+
 ## Check for missing newline at the end of the file (EOF).
 ##
 ## Thanks to:
@@ -262,6 +274,13 @@ while IFS= read -r file_name ; do
    ## Skip git-tracked symlinks. 'git ls-files' paths have no './' prefix,
    ## matching grep's output here.
    if [ -n "${git_symlink_paths[${file_name}]+_}" ]; then
+      continue
+   fi
+
+   ## Skip binary files: --null-data above cannot honor --binary-files, so a
+   ## binary file with no trailing newline would be reported here. Newline-at-EOF
+   ## is a text-only concern.
+   if is_binary_file "${file_name}"; then
       continue
    fi
 
