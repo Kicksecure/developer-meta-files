@@ -14,8 +14,14 @@ export LC_ALL=C
 
 true "$0: START."
 
-## DO NOT add --exclude-dir for any regenerable tool cache in any scan. We want
-## to flag those so they can be deleted.
+## Do NOT --exclude-dir a regenerable tool cache (e.g. __pycache__) in any scan:
+## the dir stays traversed, so a stray TEXT cache file is still flagged below and
+## can be deleted. A stray BINARY cache (e.g. a *.pyc) is NOT caught by these
+## text-oriented scans -- the missing-newline scan skips binary content by design
+## (see is_binary_file; a NUL-byte file has no meaningful newline-at-EOF) and the
+## other scans use --binary-files=without-match. Flagging stray BINARY caches for
+## deletion would need a dedicated presence check with its own policy, not a text
+## scan; deliberately out of scope here.
 
 MYDIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" && pwd )"
 
