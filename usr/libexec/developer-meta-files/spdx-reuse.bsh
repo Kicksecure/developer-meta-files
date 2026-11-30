@@ -135,6 +135,17 @@ spdx_reuse_fix_dep5_copyright() {
    tmp="$(mktemp)"
    while IFS= read -r line || [ -n "${line}" ]; do
       case "${line}" in
+         "${marker}"*"${spdx_reuse_holder}"*,* | "${marker}"*,*"${spdx_reuse_holder}"*)
+            ## Multiple comma-separated holders, one of them the company: collapsing to
+            ## the company alone would DROP the co-holders (e.g.
+            ## "Copyright: 2020 Alice, 2026 ENCRYPTED SUPPORT LLC" would lose Alice). Leave
+            ## the field for manual review -- strip only leading years -- rather than
+            ## discard attribution, and flag it.
+            rest="${line#"${marker}"}"
+            rest="$(spdx_reuse_strip_leading_years "${rest}")"
+            printf '%s\n' "${marker}${rest}"
+            printf '%s\n' "INFO: spdx_reuse_fix_dep5_copyright: '${file}' has a multi-holder 'Copyright:' field; company not auto-normalized, review by hand: ${line}" >&2
+            ;;
          "${marker}"*"${spdx_reuse_holder}"*)
             printf '%s\n' "${marker}${spdx_reuse_holder} <${email}>"
             ;;
