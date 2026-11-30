@@ -59,16 +59,15 @@ DM_GITLAB_DEV=''
 ## BEGIN Initialization functions {
 
 check_prerequisites() {
-   local empty_directories dry_run_detected arg
+   local empty_directories
 
-   ## check_prerequisites runs before main() parses args, so batch_meta_dry_run
-   ## is not set yet; detect --dry-run from argv so a dry-run never mutates.
-   dry_run_detected='false'
-   for arg in "$@"; do
-      if [ "${arg}" = '--dry-run' ]; then
-         dry_run_detected='true'
-      fi
-   done
+   ## check_prerequisites runs before main() parses args, so reuse parse_args --
+   ## the SINGLE real parser -- to learn whether this is a --dry-run invocation. A
+   ## blanket argv scan would over-detect a --dry-run token sitting AFTER the target
+   ## (parse_args breaks at the first positional and does not treat it as dry-run),
+   ## running the cleaner in dry mode on a live run. parse_args only reads "$@" into
+   ## parsed_* globals and main re-runs it, so calling it here is idempotent.
+   parse_args "$@"
 
    if ! test -d "${derivative_maker_source_code_dir}"; then
       printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' does not exist or is not a directory."
@@ -96,7 +95,7 @@ check_prerequisites() {
    ## __pycache__ dir would FATAL packaging -- forcing a manual pre-clean on
    ## every run. The helper removes ONLY untracked cache dirs (a tracked one
    ## FATALs there); '--dry-run' mutates nothing.
-   if [ "${dry_run_detected}" = 'true' ]; then
+   if [ "${parsed_dry_run}" = 'true' ]; then
       "${MYDIR}/dm-clean-regenerable-caches" --dry-run -- "${derivative_maker_source_code_dir}"
    else
       "${MYDIR}/dm-clean-regenerable-caches" -- "${derivative_maker_source_code_dir}"
