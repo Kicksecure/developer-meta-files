@@ -59,7 +59,16 @@ DM_GITLAB_DEV=''
 ## BEGIN Initialization functions {
 
 check_prerequisites() {
-   local empty_directories cache_dirs
+   local empty_directories dry_run_detected arg
+
+   ## check_prerequisites runs before main() parses args, so batch_meta_dry_run
+   ## is not set yet; detect --dry-run from argv so a dry-run never mutates.
+   dry_run_detected='false'
+   for arg in "$@"; do
+      if [ "${arg}" = '--dry-run' ]; then
+         dry_run_detected='true'
+      fi
+   done
 
    if ! test -d "${derivative_maker_source_code_dir}"; then
       printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' does not exist or is not a directory."
@@ -74,31 +83,27 @@ check_prerequisites() {
    fi
 
    test -x "${MYDIR}/dm-check-unicode"
+   test -x "${MYDIR}/dm-clean-regenerable-caches"
 
    has safe-rm
    has sq-git
    has append
    has overwrite
 
-   if ! "${MYDIR}/dm-check-unicode"; then
-      printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains Unicode or is mislocated."
-      exit 1
+   ## Clear regenerable tool caches (__pycache__/.mypy_cache/.pytest_cache)
+   ## BEFORE the content check. A stray TEXT cache file (e.g. .mypy_cache/*.json
+   ## lacking a trailing newline) would otherwise FATAL dm-check-unicode, and a
+   ## __pycache__ dir would FATAL packaging -- forcing a manual pre-clean on
+   ## every run. The helper removes ONLY untracked cache dirs (a tracked one
+   ## FATALs there); '--dry-run' mutates nothing.
+   if [ "${dry_run_detected}" = 'true' ]; then
+      "${MYDIR}/dm-clean-regenerable-caches" --dry-run -- "${derivative_maker_source_code_dir}"
+   else
+      "${MYDIR}/dm-clean-regenerable-caches" -- "${derivative_maker_source_code_dir}"
    fi
 
-   cache_dirs="$(
-      find "${derivative_maker_source_code_dir}" \
-      -not -ipath '*/.git/*' \
-      -type d \
-      \( \
-      -name '.pytest_cache' -o \
-      -name '.mypy_cache'   -o \
-      -name '__pycache__' \
-      \)
-   )"
-
-   if [ -n "${cache_dirs}" ]; then
-      printf '%s\n' \
-        "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains cache directories. Found: '${cache_dirs}'"
+   if ! "${MYDIR}/dm-check-unicode"; then
+      printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains Unicode or is mislocated."
       exit 1
    fi
 
@@ -3355,7 +3360,7 @@ declare -A -g merge_file_reset_list=()
 post_run_hook_list=( 'wait_for_git_processes' )
 
 ## Initialization and launch
-check_prerequisites
+check_prerequisites "$@"
 prepare_system
 show_debug_variable_info
 main "$@"

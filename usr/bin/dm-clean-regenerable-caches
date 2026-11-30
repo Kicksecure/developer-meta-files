@@ -1,0 +1,103 @@
+#!/bin/bash
+
+## Copyright (C) 2026 - 2026 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
+## See the file COPYING for copying conditions.
+
+## Remove regenerable Python tool caches (__pycache__, .mypy_cache,
+## .pytest_cache) that local test/mypy runs leave in the source tree. They are
+## pure regenerable residue and must never reach a packaging step or a content
+## check -- leaving them to FATAL every run would force a manual pre-clean, a
+## step easy to forget.
+##
+## Safe by construction:
+## - Removes ONLY a cache dir that holds zero git-tracked files (untracked
+##   residue). A cache dir containing a tracked file is a real surprise: it is
+##   reported as FATAL and never deleted.
+## - '--dry-run' reports what would be removed and mutates nothing.
+## - Uses safe-rm, never bare rm.
+##
+## Usage: dm-clean-regenerable-caches [--dry-run] -- <source-tree-dir>
+
+set -o errexit
+set -o nounset
+set -o pipefail
+set -o errtrace
+shopt -s inherit_errexit
+shopt -s shift_verbose
+export LC_ALL=C
+
+dry_run='false'
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run)
+      dry_run='true'
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      printf '%s\n' "$0: ERROR: unknown option '$1'." >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$#" -ne 1 ]; then
+  printf '%s\n' "$0: ERROR: usage: $0 [--dry-run] -- <source-tree-dir>" >&2
+  exit 2
+fi
+
+source_tree_dir="$1"
+
+if [ ! -d "${source_tree_dir}" ]; then
+  printf '%s\n' "$0: ERROR: '${source_tree_dir}' does not exist or is not a directory." >&2
+  exit 2
+fi
+
+cache_dirs="$(
+  find "${source_tree_dir}" \
+    -not -ipath '*/.git/*' \
+    -type d \
+    \( \
+    -name '.pytest_cache' -o \
+    -name '.mypy_cache'   -o \
+    -name '__pycache__' \
+    \)
+)"
+
+if [ -z "${cache_dirs}" ]; then
+  exit 0
+fi
+
+surprise_cache_dirs=''
+
+while IFS= read -r cache_dir; do
+  if [ -z "${cache_dir}" ]; then
+    continue
+  fi
+  ## 'git -C' resolves the enclosing repo (submodule-aware); pathspec '.'
+  ## limits the listing to this dir. A non-empty result means a tracked file
+  ## lives inside, so never delete it -- report as a surprise instead.
+  cache_tracked="$(git -C "${cache_dir}" ls-files -- . 2>/dev/null || true)"
+  if [ -n "${cache_tracked}" ]; then
+    surprise_cache_dirs+="${cache_dir}"$'\n'
+    continue
+  fi
+  if [ "${dry_run}" = 'true' ]; then
+    printf '%s\n' "INFO: --dry-run: would remove regenerable cache dir: '${cache_dir}'"
+  else
+    safe-rm --recursive --force -- "${cache_dir}"
+  fi
+done <<< "${cache_dirs}"
+
+if [ -n "${surprise_cache_dirs}" ]; then
+  printf '%s\n' "$0: ERROR: cache directories contain git-tracked files (refusing to auto-remove): '${surprise_cache_dirs}'" >&2
+  exit 1
+fi
+
+exit 0
