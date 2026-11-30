@@ -44,6 +44,11 @@ sbom_archive_apt_root() {
    local codename="$2"
    local root_dir="$3"
 
+   ## Symlink TARGETS must be absolute. A relative repo_dir (e.g. './repo') would be
+   ## stored verbatim in the link and then resolved relative to the lists dir (a mktemp
+   ## tree), not the caller's cwd, so debsbom could not read the linked index.
+   repo_dir="$(cd -- "${repo_dir}" && pwd -P)"
+
    local lists_dir="${root_dir}/var/lib/apt/lists"
    mkdir --parents -- "${lists_dir}"
    ln --symbolic --force -- \
@@ -96,14 +101,24 @@ sbom_archive_present() {
    local version="$4"
    local arch="$5"
 
-   local packages_file count total=0
+   local packages_file count status total=0
    for packages_file in "${repo_dir}/dists/${codename}"/*/binary-*/Packages; do
       [ -f "${packages_file}" ] || continue
+      ## grep-dctrl --count prints a number and exits 0 whether or not it matched (a
+      ## no-match is a valid 0 count); exit >= 2 is a real error, e.g. an unreadable
+      ## index. It prints '0' even on error, so the exit STATUS is the only signal --
+      ## capture it and FAIL (return 2) rather than let an index-read error read as
+      ## absence and silently skip a package that is actually present.
+      status=0
       count="$(grep-dctrl \
          --exact-match --field=Package "${name}" \
          --and --exact-match --field=Version "${version}" \
          --and --exact-match --field=Architecture "${arch}" \
-         --count "${packages_file}")"
+         --count "${packages_file}")" || status=$?
+      if [ "${status}" -ge 2 ]; then
+         printf '%s\n' "ERROR: sbom_archive_present: grep-dctrl failed (status ${status}) reading '${packages_file}'." >&2
+         return 2
+      fi
       total=$(( total + count ))
    done
    [ "${total}" -gt 0 ]
@@ -122,10 +137,23 @@ sbom_archive_if_present() {
    local source_date_epoch="$7"
    local archive_dir="$8"
 
-   if ! sbom_archive_present "${repo_dir}" "${codename}" "${name}" "${version}" "${pkg_arch}"; then
-      printf '%s\n' "INFO: sbom_archive: '${name}' ${version} ${pkg_arch} not in the index; skipping."
-      return 0
-   fi
+   ## present (0) -> archive; absent (1) -> INFO-skip; error (>= 2, e.g. an unreadable
+   ## index) -> propagate as a failure, never a silent successful skip.
+   local present_status=0
+   sbom_archive_present "${repo_dir}" "${codename}" "${name}" "${version}" "${pkg_arch}" \
+      || present_status=$?
+   case "${present_status}" in
+      0)
+         ;;
+      1)
+         printf '%s\n' "INFO: sbom_archive: '${name}' ${version} ${pkg_arch} not in the index; skipping."
+         return 0
+         ;;
+      *)
+         printf '%s\n' "ERROR: sbom_archive_if_present: index lookup failed for '${name}' ${version} ${pkg_arch}." >&2
+         return 1
+         ;;
+   esac
    sbom_archive_one \
       "${repo_dir}" "${codename}" "${name}" "${version}" \
       "${pkg_arch}" "${distro_arch}" "${source_date_epoch}" "${archive_dir}" >/dev/null
@@ -145,19 +173,26 @@ sbom_archive_one() {
    local source_date_epoch="$7"
    local archive_dir="$8"
 
-   local root_dir serial timestamp out
+   local root_dir serial timestamp out stage_dir stage_out
    root_dir="$(mktemp --directory)"
    sbom_archive_apt_root "${repo_dir}" "${codename}" "${root_dir}"
 
    serial="$(sbom_archive_serial "${name}" "${version}" "${pkg_arch}")"
    timestamp="$(date --utc --date="@${source_date_epoch}" +%Y-%m-%dT%H:%M:%SZ)"
 
-   mkdir --parents -- "${archive_dir}"
    ## Filename follows .deb convention (epoch stripped); the pkglist keeps the FULL version
    ## (with epoch) so it matches the reprepro index exactly.
    out="${archive_dir}/${name}_${version##*:}_${pkg_arch}.cdx.json"
-   ## debsbom appends '.cdx.json' to --out, so strip it from the target path. The pkglist
-   ## line debsbom reads from stdin is 'name version arch'.
+
+   ## Generate into a STAGING dir outside the archive, validate, then move into place.
+   ## debsbom opens its destination before serialization, so a failed or interrupted write
+   ## leaves an empty/partial file there; writing straight into archive_dir would let a
+   ## later run's 'git add --all' commit that unvalidated residue. A mktemp staging tree
+   ## keeps a crash's partial output out of the archive entirely.
+   stage_dir="$(mktemp --directory)"
+   stage_out="${stage_dir}/sbom.cdx.json"
+   ## debsbom appends '.cdx.json' to --out, so strip it. The pkglist line debsbom reads
+   ## from stdin is 'name version arch'.
    printf '%s\n' "${name} ${version} ${pkg_arch}" \
       | debsbom generate \
            --from-pkglist \
@@ -166,7 +201,7 @@ sbom_archive_one() {
            --cdx-serialnumber "${serial}" \
            --timestamp "${timestamp}" \
            --distro-arch "${distro_arch}" \
-           --out "${out%.cdx.json}"
+           --out "${stage_out%.cdx.json}"
 
    safe-rm --recursive --force -- "${root_dir}"
 
@@ -175,14 +210,17 @@ sbom_archive_one() {
    ## in that case, so without this check Track B would silently archive a hash-less record
    ## that defeats its own purpose. Fail loud instead.
    if ! jq --exit-status '[.components[]? | select((.hashes // []) | length > 0)] | length > 0' \
-         "${out}" >/dev/null; then
-      ## Remove the unresolved file so a later run's 'git add --all' cannot commit a
-      ## hash-less record.
-      safe-rm --force -- "${out}"
+         "${stage_out}" >/dev/null; then
+      safe-rm --recursive --force -- "${stage_dir}"
       printf '%s\n' \
          "ERROR: sbom_archive_one: '${name} ${version} ${pkg_arch}' did not resolve in the reprepro index (no hashes); unresolved SBOM discarded." >&2
       return 1
    fi
+
+   ## Only a validated SBOM reaches the archive.
+   mkdir --parents -- "${archive_dir}"
+   mv -- "${stage_out}" "${out}"
+   safe-rm --recursive --force -- "${stage_dir}"
    printf '%s\n' "${out}"
 }
 

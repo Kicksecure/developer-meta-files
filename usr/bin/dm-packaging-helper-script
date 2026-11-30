@@ -2831,6 +2831,17 @@ pkg_sbom_archive() {
    ## derivative_repository_name would otherwise abort the whole shell instead of no-op'ing.
    [ -f debian/control ] || return 0
 
+   ## debsbom is deliberately NOT a hard Depends of developer-meta-files: it ships
+   ## only in trixie-backports/sid and is unsatisfiable on the trixie-only build host
+   ## (test_dmf_debsbom_not_hard_depends enforces this). The resolved SBOM archive is
+   ## best-effort LOCAL provenance, so a build host without debsbom must SKIP it with a
+   ## notice -- never let 'debsbom generate' abort packaging under errexit before
+   ## deb-cleanup. A maintainer running dm-sbom-archive directly still fails loud.
+   if ! has debsbom; then
+      true "INFO: ${FUNCNAME[0]}: debsbom not installed; skipping resolved SBOM archive (local provenance only)."
+      return 0
+   fi
+
    archive_dir="${dist_sbom_archive_dir:-${HOME}/sourcesown/dist-sbom}"
    ## Authoritative local-repo path. help-steps/misc-helpers.bsh computes
    ## dist_apt_repository_folder = apt_repo_output_base/aptrepo_local/<repo>; for the 'local'
