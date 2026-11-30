@@ -59,31 +59,45 @@ if [ ! -d "${source_tree_dir}" ]; then
   exit 2
 fi
 
-cache_dirs="$(
-  find "${source_tree_dir}" \
+cache_list="$(mktemp)"
+# shellcheck disable=SC2317  # reached only via the EXIT trap
+clean_caches_cleanup() {
+  safe-rm --force -- "${cache_list}"
+}
+trap clean_caches_cleanup EXIT
+
+## NUL-delimited discovery. A cache path may legitimately contain a newline, so
+## reading it through a scalar + line split would truncate the name and could then
+## match an unrelated prefix (e.g. deleting 'scratch' for a cache at
+## $'scratch\nx/__pycache__'). A bash scalar cannot hold NUL either, so stream
+## 'find -print0' to a file. A find failure propagates instead of silently
+## proceeding on partial output.
+if ! find "${source_tree_dir}" \
     -not -ipath '*/.git/*' \
     -type d \
     \( \
     -name '.pytest_cache' -o \
     -name '.mypy_cache'   -o \
     -name '__pycache__' \
-    \)
-)"
-
-if [ -z "${cache_dirs}" ]; then
-  exit 0
+    \) \
+    -print0 > "${cache_list}"; then
+  printf '%s\n' "$0: ERROR: cache discovery (find) failed under '${source_tree_dir}'." >&2
+  exit 1
 fi
 
 surprise_cache_dirs=''
 
-while IFS= read -r cache_dir; do
-  if [ -z "${cache_dir}" ]; then
+while IFS= read -r -d '' cache_dir; do
+  ## 'git -C' resolves the enclosing repo (submodule-aware); pathspec '.' limits
+  ## the listing to this dir. REQUIRE the query to SUCCEED: git refuses on dubious
+  ## ownership or a non-repo, and swallowing that into an empty listing would
+  ## authorize deleting a dir whose contents were never actually verified. Only a
+  ## SUCCESSFUL empty listing authorizes cleanup; a failure or a non-empty listing
+  ## is a surprise that is reported, never deleted.
+  if ! cache_tracked="$(git -C "${cache_dir}" ls-files -- . 2>/dev/null)"; then
+    surprise_cache_dirs+="${cache_dir} (git query failed)"$'\n'
     continue
   fi
-  ## 'git -C' resolves the enclosing repo (submodule-aware); pathspec '.'
-  ## limits the listing to this dir. A non-empty result means a tracked file
-  ## lives inside, so never delete it -- report as a surprise instead.
-  cache_tracked="$(git -C "${cache_dir}" ls-files -- . 2>/dev/null || true)"
   if [ -n "${cache_tracked}" ]; then
     surprise_cache_dirs+="${cache_dir}"$'\n'
     continue
@@ -93,10 +107,10 @@ while IFS= read -r cache_dir; do
   else
     safe-rm --recursive --force -- "${cache_dir}"
   fi
-done <<< "${cache_dirs}"
+done < "${cache_list}"
 
 if [ -n "${surprise_cache_dirs}" ]; then
-  printf '%s\n' "$0: ERROR: cache directories contain git-tracked files (refusing to auto-remove): '${surprise_cache_dirs}'" >&2
+  printf '%s\n' "$0: ERROR: cache directories contain git-tracked files or the git query failed (refusing to auto-remove): '${surprise_cache_dirs}'" >&2
   exit 1
 fi
 
