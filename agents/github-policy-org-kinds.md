@@ -245,9 +245,17 @@ every repo:
 - `pkg_update_consumer_workflows` refreshes a package's copy from it;
   `dependabot_yml_is_manual` skips any file carrying a
   `## propagation: manual` marker (opt-out for a hand-tuned config).
-- A repo with nothing to track carries no file; nothing adds one on its
-  behalf. The repos that need it pin third-party Action SHAs -- what
-  the W-007 `DEPENDABOT-MISSING` check in `test_workflow_yaml.py` flags.
+- `pkg_install_dependabot_yml` auto-installs the canonical file into any
+  repo that has a `.github/workflows/` directory and does not already
+  carry one -- directory presence, not a hand-picked list, is the
+  install condition. A repo with no `.github/workflows/` carries no
+  file; nothing adds one on its behalf. Because install keys on file
+  ABSENCE, deleting the file does NOT persist an opt-out: the next
+  refresh re-installs it. To opt out, keep the file and mark it
+  `## propagation: manual` -- the manual-marker guarantee covers an
+  EXISTING file's contents (skips updates), not its removal. Repos that
+  pin third-party Action SHAs are what the W-007 `DEPENDABOT-MISSING`
+  check in `test_workflow_yaml.py` flags.
 
 The `groups:` block (with `applies-to: security-updates`) is the
 durable, source-controlled form for per-repo custom grouping on the
@@ -263,8 +271,15 @@ config to live somewhere not ff-synced from SOURCE. The per-fork UI
 enable above cuts the other way and is the saving grace: because a fork
 never auto-enables version updates from a synced file, the shared file
 is INERT on the mirror until someone enables it per-repo in the UI --
-the split is effectively made by that enable, not by file presence. This
-is a maintenance-model question, not a policy-encoding one. The
+the split is effectively made by that enable, not by file presence. The
+per-fork enable only makes a PRESENT file inert, though; it does not
+cover file REMOVAL. When the SOURCE file is deleted -- as the
+version-config audit requires -- the next MIRROR ff-sync removes the
+shared object from the mirror too, leaving it with no version-update
+config and no per-repo enable left to act on. So the shared-file split
+stays UNRESOLVED until a procedure keeps the MIRROR configuration across
+a SOURCE deletion. This is a maintenance-model question, not a
+policy-encoding one. The
 alerts/security pair (real per-repo API setters, no config file) is
 unambiguous: on for the mirror, actively deleted elsewhere.
 
