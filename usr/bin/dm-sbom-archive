@@ -44,10 +44,19 @@ sbom_archive_apt_root() {
    local codename="$2"
    local root_dir="$3"
 
-   ## Symlink TARGETS must be absolute. A relative repo_dir (e.g. './repo') would be
-   ## stored verbatim in the link and then resolved relative to the lists dir (a mktemp
-   ## tree), not the caller's cwd, so debsbom could not read the linked index.
-   repo_dir="$(cd -- "${repo_dir}" && pwd -P)"
+   ## Symlink TARGETS must be absolute. A relative repo_dir (e.g. './repo') would be stored
+   ## verbatim in the link and then resolved relative to the lists dir (a mktemp tree), not the
+   ## caller's cwd, so debsbom could not read the linked index. Prefix to absolute WITHOUT 'cd':
+   ## 'cd' consults CDPATH for a relative operand and would echo the resolved path into the
+   ## command substitution, 'cd -- -' means OLDPWD (not './-'), and '$(...)' strips a trailing
+   ## newline -- each would corrupt the path. A leading '/' is all the symlink target needs.
+   case "${repo_dir}" in
+      /*)
+         ;;
+      *)
+         repo_dir="${PWD}/${repo_dir}"
+         ;;
+   esac
 
    local lists_dir="${root_dir}/var/lib/apt/lists"
    mkdir --parents -- "${lists_dir}"
@@ -175,12 +184,9 @@ sbom_archive_one() {
 
    local root_dir serial timestamp out stage_dir stage_out rc message
 
-   ## serial/timestamp/out first: cheap, and a failure here leaks no temp tree.
+   ## serial/timestamp first: cheap, and a failure here leaks no temp tree.
    serial="$(sbom_archive_serial "${name}" "${version}" "${pkg_arch}")"
    timestamp="$(date --utc --date="@${source_date_epoch}" +%Y-%m-%dT%H:%M:%SZ)"
-   ## Filename follows .deb convention (epoch stripped); the pkglist keeps the FULL version
-   ## (with epoch) so it matches the reprepro index exactly.
-   out="${archive_dir}/${name}_${version##*:}_${pkg_arch}.cdx.json"
 
    ## Generate into a STAGING tree, validate, then publish atomically. debsbom opens its
    ## destination before serialization, so a failed or interrupted write leaves an
@@ -188,23 +194,29 @@ sbom_archive_one() {
    ## is ready. Stage UNDER archive_dir: a subdir is always on the archive's own filesystem,
    ## so the final publish is a same-fs rename(2) -- atomic, never a cross-fs copy+unlink an
    ## interrupt could truncate (destroying an existing valid SBOM). The apt-root nests in the
-   ## SAME tree so one cleanup frees both; sbom_archive_commit EXCLUDES '.dm-sbom-stage.*' from
-   ## 'git add', so a hard-killed run's residue inside the archive is never committed.
+   ## SAME tree so one cleanup frees both; sbom_archive_commit ignores '.dm-sbom-stage.*' via a
+   ## committed .gitignore, so a hard-killed run's residue inside the archive is never committed.
    ##
    ## archive_dir is made absolute FIRST: every staging/publish path derives from it, and a
-   ## relative or dash-prefixed value would otherwise feed debsbom/jq/mv a leading '-' read as
-   ## an option (silently bypassing the hash guard). mkdir + mktemp are checked explicitly so a
-   ## bad archive_dir (a regular file, an unwritable or empty path) fails loud instead of
-   ## falling through to '/' when a source-able caller runs with errexit suspended ('if !' /
-   ## '|| rc=$?').
+   ## relative or '-'-prefixed value would otherwise feed debsbom/jq/mv a leading '-' read as an
+   ## option (silently bypassing the hash guard). Prefix WITHOUT 'cd' (CDPATH echo / 'cd -- -' ==
+   ## OLDPWD / '$(...)' trailing-newline strip would each corrupt the path); a leading '/' is all
+   ## the downstream tools need. mkdir + mktemp are then checked so a bad archive_dir (a regular
+   ## file, an unwritable or empty path) fails loud instead of falling through to '/' when a
+   ## source-able caller runs with errexit suspended ('if !' / '|| rc=$?').
+   case "${archive_dir}" in
+      /*)
+         ;;
+      *)
+         archive_dir="${PWD}/${archive_dir}"
+         ;;
+   esac
    if ! mkdir --parents -- "${archive_dir}"; then
       printf '%s\n' "ERROR: sbom_archive_one: cannot create archive dir '${archive_dir}'." >&2
       return 1
    fi
-   if ! archive_dir="$(cd -- "${archive_dir}" && pwd -P)"; then
-      printf '%s\n' "ERROR: sbom_archive_one: archive dir is not a usable directory." >&2
-      return 1
-   fi
+   ## Filename follows .deb convention (epoch stripped); the pkglist keeps the FULL version
+   ## (with epoch, below) so it matches the reprepro index exactly.
    out="${archive_dir}/${name}_${version##*:}_${pkg_arch}.cdx.json"
    if ! stage_dir="$(mktemp --directory --tmpdir="${archive_dir}" .dm-sbom-stage.XXXXXXXX)"; then
       printf '%s\n' "ERROR: sbom_archive_one: cannot create staging dir under '${archive_dir}'." >&2
@@ -213,27 +225,31 @@ sbom_archive_one() {
    root_dir="${stage_dir}/aptroot"
    stage_out="${stage_dir}/sbom.cdx.json"
 
-   ## Single-exit error handling: each fallible step sets rc+message and the ladder stops at
-   ## the first failure; cleanup then runs EXACTLY once below, on EVERY path -- so a failure in
-   ## apt-root setup or debsbom no longer leaks the staging tree (sbom_archive_run would abort
-   ## before its own commit, so there is no later sweep to rely on). No trap -- under the
-   ## caller's 'set -o errtrace' a RETURN/ERR trap is inherited by nested calls and would wipe
-   ## the stage mid-run, while an EXIT trap would clobber the caller's own. apt-root build and
-   ## mkdir are checked here (their own status), so a failure there also routes through cleanup.
+   ## apt-root build runs under ACTIVE errexit, NOT in the ladder below: a function called as
+   ## 'if ! f' runs its whole body with errexit SUSPENDED, so an internal mkdir/ln failure (an
+   ## ENOSPC, or ENAMETOOLONG on one component's symlink) would be masked and f could return 0
+   ## on a half-built root -- debsbom would then run on an incomplete apt-root and the real
+   ## fault be misreported downstream as "did not resolve". Fail-fast loudly here instead. A
+   ## failure aborts before the cleanup below, leaking this one stage_dir on disk; that is
+   ## harmless (the committed .gitignore keeps '.dm-sbom-stage.*' out of every commit) and rare
+   ## (sbom_archive_run guards repo_dir before calling).
+   mkdir --parents -- "${root_dir}"
+   sbom_archive_apt_root "${repo_dir}" "${codename}" "${root_dir}"
+
+   ## Single-exit error handling for the remaining fallible steps: each sets rc+message and the
+   ## ladder stops at the first failure; cleanup then runs EXACTLY once below, on EVERY path. No
+   ## trap -- under the caller's 'set -o errtrace' a RETURN/ERR trap is inherited by nested calls
+   ## and command substitutions and would wipe the stage mid-run, while an EXIT trap would
+   ## clobber the caller's own. Each condition is a pipeline or single command, so errexit is
+   ## suspended cleanly for a source-able caller and pipefail still surfaces debsbom's status.
    ## debsbom appends '.cdx.json' to --out, so strip it; the pkglist line read from stdin is
    ## 'name version arch'. The jq guard rejects a hash-less SBOM (debsbom only WARNS on a
-   ## name/version/arch mismatch). 'mv --force --no-target-directory' overwrites an existing
-   ## SBOM without prompting (never blocks on a read-only target) yet makes a non-regular file
-   ## at ${out} an ERROR, not a destination to move INTO (which would escape the archive).
+   ## name/version/arch mismatch). 'mv --force --no-target-directory' overwrites an existing SBOM
+   ## without prompting (never blocks on a read-only target) yet makes a non-regular file at
+   ## ${out} an ERROR, not a destination to move INTO (which would escape the archive).
    rc=0
    message=""
-   if ! mkdir --parents -- "${root_dir}"; then
-      rc=1
-      message="cannot create apt-root staging dir for '${name} ${version} ${pkg_arch}'"
-   elif ! sbom_archive_apt_root "${repo_dir}" "${codename}" "${root_dir}"; then
-      rc=1
-      message="apt-root build failed for '${name} ${version} ${pkg_arch}'"
-   elif ! printf '%s\n' "${name} ${version} ${pkg_arch}" \
+   if ! printf '%s\n' "${name} ${version} ${pkg_arch}" \
          | debsbom generate \
               --from-pkglist \
               --root "${root_dir}" \
@@ -275,11 +291,17 @@ sbom_archive_commit() {
       git -C "${archive_dir}" init --quiet
    fi
    ## EXCLUDE staging residue ('.dm-sbom-stage.*', what a hard-killed sbom_archive_one leaves)
-   ## from the commit rather than deleting it: a destructive sweep in the shared archive could
-   ## race a concurrent run's LIVE staging dir (the commit itself is single-writer). The
-   ## pathspec never stages the residue and never touches it, so it cannot be committed and a
-   ## peer's in-flight stage is safe; a dangling-symlink residue is excluded the same way.
-   git -C "${archive_dir}" add --all -- ':(exclude).dm-sbom-stage.*'
+   ## via a committed .gitignore, NOT a command-line exclude pathspec: a caller's
+   ## GIT_GLOB_PATHSPECS / GIT_NOGLOB_PATHSPECS / GIT_LITERAL_PATHSPECS silently defeats a
+   ## ':(exclude)...' pathspec (residue then gets committed, or 'git add' aborts), while
+   ## .gitignore is immune to those. Ignoring (not deleting) also keeps a concurrent run's
+   ## LIVE staging dir safe -- the commit never stages or touches it; a dangling-symlink
+   ## residue is ignored the same way. Idempotent and content-preserving (append-if-absent).
+   if [ ! -f "${archive_dir}/.gitignore" ] \
+      || ! grep --quiet --line-regexp --fixed-strings '.dm-sbom-stage.*' -- "${archive_dir}/.gitignore"; then
+      printf '%s\n' '.dm-sbom-stage.*' >> "${archive_dir}/.gitignore"
+   fi
+   git -C "${archive_dir}" add --all
    if git -C "${archive_dir}" diff --cached --quiet; then
       return 0
    fi
