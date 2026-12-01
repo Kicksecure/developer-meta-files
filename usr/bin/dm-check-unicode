@@ -26,23 +26,15 @@ else
 fi
 
 ## helper-scripts location: prefer HELPER_SCRIPTS_PATH (exported by the
-## derivative-maker build's help-steps during bootstrap, before helper-scripts
-## is installed); else the in-tree copy when present, else EMPTY (installed /usr).
-## Export it so run-via-helper-scripts (below) inherits this same tree instead of
+## derivative-maker build's help-steps during bootstrap, before
+## helper-scripts is installed); fall back to the in-tree copy. Export it so
+## run-via-helper-scripts (below) inherits this same tree instead of
 ## re-deriving its own. Resolved HERE, above the was_executed source, because
 ## check_runtime.bsh is located via HELPER_SCRIPTS_PATH and this script can run
 ## during the build bootstrap before helper-scripts is installed to /usr.
-if ! [ -v HELPER_SCRIPTS_PATH ]; then
-   ## In-tree copy (build bootstrap, before install to /usr). When that tree is
-   ## absent, leave EMPTY so the '${HELPER_SCRIPTS_PATH:-}' / '${HELPER_SCRIPTS_PATH}'
-   ## uses below resolve to the installed /usr paths, instead of sourcing/exec'ing
-   ## from a derived path that need not exist.
-   if [ -d "${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts" ]; then
-      HELPER_SCRIPTS_PATH="${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts"
-   else
-      HELPER_SCRIPTS_PATH=""
-   fi
-fi
+## A hostile HELPER_SCRIPTS_PATH (or environment) is OUT OF SCOPE: an attacker
+## who controls the environment already controls the machine.
+[ -v HELPER_SCRIPTS_PATH ] || HELPER_SCRIPTS_PATH="${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts"
 export HELPER_SCRIPTS_PATH
 
 ## provides was_executed
