@@ -99,6 +99,11 @@ check_symlink() {
 
 find_symlinks() {
    local symlink found_symlink
+   ## Membership below is tested with '${seen_symlink[${symlink}]+_}' -- the '+_'
+   ## parameter expansion is "set? then '_', else empty", an associative STRING-key
+   ## lookup. NOT '[ -v "seen_symlink[${symlink}]" ]': the test builtin arithmetic-
+   ## evaluates the subscript even for an associative array, so a crafted symlink
+   ## name like 'x[$(cmd)]' would execute cmd.
    local -A seen_symlink
    local -a all_symlinks=()
    found_symlink=""
