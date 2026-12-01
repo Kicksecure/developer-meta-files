@@ -44,14 +44,20 @@ sbom_archive_apt_root() {
    local codename="$2"
    local root_dir="$3"
 
-   ## Pin repo_dir to its ABSOLUTE, symlink-resolved path and VALIDATE it exists. Symlink
-   ## targets must be absolute (a relative repo_dir would be stored verbatim in the link and
-   ## resolved relative to the lists dir -- a mktemp tree -- not the caller's cwd); and a
-   ## nonexistent / non-directory / unreadable repo_dir must fail HERE, not yield a dangling
-   ## Release link and an empty apt-root that debsbom misreports as "did not resolve". Make it
-   ## absolute FIRST so 'cd' never consults CDPATH (CDPATH applies only to a relative operand)
-   ## and '-' can never be the cd operand; 'cd ... pwd -P' then validates it and pins the
-   ## PHYSICAL path, so a later symlink retarget cannot redirect the links.
+   ## repo_dir must be a non-empty, ABSOLUTE, existing directory. Symlink targets must be
+   ## absolute (a relative repo_dir would be stored verbatim in the link and resolved relative
+   ## to the lists dir -- a mktemp tree -- not the caller's cwd); an empty value would become
+   ## "${PWD}/"; and a missing/non-directory repo_dir must fail HERE with a clean "apt-root
+   ## build failed" rather than yield a dangling Release link that debsbom misreports as "did
+   ## not resolve". Prefix to absolute, do NOT canonicalize with 'cd ... pwd -P': logical 'cd'
+   ## (-L) collapses a 'symlink/..' operand differently from the kernel path-walk every other
+   ## reader here uses (presence check, glob, debsbom), and '$(cd...)' strips trailing newlines
+   ## from the path -- both silently pick the WRONG directory. Resolving symlinks is unneeded:
+   ## every reader uses this one string, so they agree; a concurrent symlink-retarget mid-build
+   ## is out of scope (nothing hostile shares the build tree).
+   if [ -z "${repo_dir}" ]; then
+      return 1
+   fi
    case "${repo_dir}" in
       /*)
          ;;
@@ -59,7 +65,7 @@ sbom_archive_apt_root() {
          repo_dir="${PWD}/${repo_dir}"
          ;;
    esac
-   repo_dir="$(cd -- "${repo_dir}" && pwd -P)" || return 1
+   [ -d "${repo_dir}" ] || return 1
 
    ## Every fallible step returns non-zero EXPLICITLY (not via errexit): sbom_archive_one calls
    ## this inside an 'if ! ...' ladder, which suspends errexit through the whole body, so an
@@ -204,14 +210,14 @@ sbom_archive_one() {
    ## SAME tree so one cleanup frees both; sbom_archive_commit ignores '.dm-sbom-stage.*' via a
    ## committed .gitignore, so a hard-killed run's residue inside the archive is never committed.
    ##
-   ## archive_dir is pinned to an ABSOLUTE, symlink-resolved path FIRST: every staging/publish
-   ## path derives from it, and a relative or '-'-prefixed value would otherwise feed
-   ## debsbom/jq/mv a leading '-' read as an option (silently bypassing the hash guard). An
-   ## empty value is rejected explicitly -- the absolute-prefix below would turn "" into
-   ## "${PWD}/" and silently write to the cwd. Make it absolute FIRST so 'cd' never consults
-   ## CDPATH (CDPATH applies only to a relative operand) and '-' can never be the cd operand;
-   ## 'cd ... pwd -P' then validates it and pins the PHYSICAL path, so a later symlink retarget
-   ## cannot redirect the staging/publish/cleanup below.
+   ## archive_dir must be a non-empty, ABSOLUTE path: every staging/publish path derives from
+   ## it, a relative or '-'-prefixed value would feed debsbom/jq/mv a leading '-' read as an
+   ## option (bypassing the hash guard), and an empty value would become "${PWD}/" and silently
+   ## write to the cwd. Prefix to absolute, do NOT canonicalize with 'cd ... pwd -P': logical
+   ## 'cd' (-L) collapses a 'symlink/..' operand differently from the kernel path-walk the rest
+   ## of the function uses, and '$(cd...)' strips trailing newlines -- both would silently pick
+   ## the WRONG directory. mkdir then validates it is creatable; resolving symlinks is unneeded
+   ## (every step uses this one string; a concurrent symlink-retarget mid-build is out of scope).
    if [ -z "${archive_dir}" ]; then
       printf '%s\n' "ERROR: sbom_archive_one: archive dir is empty." >&2
       return 1
@@ -225,10 +231,6 @@ sbom_archive_one() {
    esac
    if ! mkdir --parents -- "${archive_dir}"; then
       printf '%s\n' "ERROR: sbom_archive_one: cannot create archive dir '${archive_dir}'." >&2
-      return 1
-   fi
-   if ! archive_dir="$(cd -- "${archive_dir}" && pwd -P)"; then
-      printf '%s\n' "ERROR: sbom_archive_one: archive dir is not a usable directory." >&2
       return 1
    fi
    ## Filename follows .deb convention (epoch stripped); the pkglist keeps the FULL version
@@ -320,12 +322,16 @@ sbom_archive_commit() {
    fi
    if [ ! -f "${gitignore}" ] \
       || ! grep --quiet --line-regexp --fixed-strings '.dm-sbom-stage.*' -- "${gitignore}"; then
-      ## Guarantee a trailing newline before appending, so the rule cannot glue onto a
-      ## non-newline-terminated final line (which would corrupt both that line and the rule).
-      if [ -s "${gitignore}" ] && [ -n "$(tail --bytes=1 -- "${gitignore}")" ]; then
-         printf '%s\n' '' >> "${gitignore}"
+      ## Put the rule on its OWN line. When the file is non-empty, prepend a newline FIRST so
+      ## the rule can never glue onto a last line that lacks one (a blank line, if the file
+      ## already ended in a newline, is harmless to git). Do NOT inspect the last byte via
+      ## '$(tail ...)' to decide -- command substitution strips NUL and trailing newlines, so a
+      ## NUL- or newline-terminated file would be misjudged. Each append is checked so a failed
+      ## write is not silently ignored when a source-able caller has suspended errexit.
+      if [ -s "${gitignore}" ]; then
+         printf '%s\n' '' >> "${gitignore}" || return 1
       fi
-      printf '%s\n' '.dm-sbom-stage.*' >> "${gitignore}"
+      printf '%s\n' '.dm-sbom-stage.*' >> "${gitignore}" || return 1
    fi
    git -C "${archive_dir}" add --all
    if git -C "${archive_dir}" diff --cached --quiet; then
