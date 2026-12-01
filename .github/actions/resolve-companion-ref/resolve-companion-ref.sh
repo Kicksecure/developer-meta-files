@@ -96,7 +96,12 @@ esac
 ## error: by design (see header) ANY probe failure -- a transient network
 ## error included -- falls through to 'master', never reddening this
 ## unrelated job.
-if git ls-remote --exit-code --branches -- \
+## No --heads/--branches: the explicit refs/heads/ refspec already scopes the
+## query to that one branch, and --branches (the modern spelling of --heads) is
+## unknown to git < 2.46, so it errors on older container images (debian
+## oldstable, ubuntu 22.04/24.04) and -- errors being swallowed to 'master' by
+## design -- silently defeats companion resolution there.
+if git ls-remote --exit-code -- \
       "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" \
       > /dev/null 2>&1
 then
