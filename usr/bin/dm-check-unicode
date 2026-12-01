@@ -196,6 +196,17 @@ ${grep_missing_newline_result_filtered[*]}"
    return 1
 }
 
+## Unicode allow-list. KEEP at column 0 (unindented): the dist-ai
+## test_check_unicode_whitelist.sh sed-extracts '^whitelist_list=(' .. '^)' and
+## '^whitelist_pattern=' from this file's text. Indenting these (e.g. into main())
+## makes the extraction match nothing and the whitelist regression test fail.
+whitelist_list=(
+   './packages/kicksecure/kicksecure-base-files/debian/copyright'
+   './packages/kicksecure/helper-scripts/usr/lib/python3/dist-packages/stdisplay/tests/stdisplay.py'
+   './windows/Whonix-Starter/COPYING.txt'
+)
+whitelist_pattern="($(IFS=$'\n'; printf '%s' "${whitelist_list[*]}" | sed -z 's/\n/|/g'))";
+
 main() {
    set -o errexit
    set -o nounset
@@ -254,13 +265,6 @@ main() {
          "./" \
       )" \
       || true
-
-   whitelist_list=(
-      './packages/kicksecure/kicksecure-base-files/debian/copyright'
-      './packages/kicksecure/helper-scripts/usr/lib/python3/dist-packages/stdisplay/tests/stdisplay.py'
-      './windows/Whonix-Starter/COPYING.txt'
-   )
-   whitelist_pattern="($(IFS=$'\n'; printf '%s' "${whitelist_list[*]}" | sed -z 's/\n/|/g'))";
 
    filtered_output=$(printf '%s\n' "${grep_find_unicode_wrapper_output}" | grep --invert-match --extended-regexp -- "${whitelist_pattern}" || true)
 
