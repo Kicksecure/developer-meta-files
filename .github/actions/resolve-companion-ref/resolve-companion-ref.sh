@@ -118,17 +118,25 @@ esac
 ##
 ## ls-remote output is '<sha>\t<ref>'; split on TAB and compare the second
 ## field exactly. Capture to a var, never pipe-to-while: a flag set inside
-## a piped 'while' is lost to the subshell. '|| true' preserves fail-open:
-## ANY probe error (network, missing repo) yields no lines -> no match ->
-## the fallthrough to 'master' below holds. (emit exits, so a hit ends the
-## script in-loop; an empty capture yields one empty iteration that cannot
-## match.)
-companion_refs="$(git ls-remote -- "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" 2>/dev/null || true)"
+## a piped 'while' is lost to the subshell.
+##
+## Gate the match on ls-remote's EXIT STATUS, not just its stdout: git can
+## print matched refs and THEN exit nonzero on a mid-stream transport
+## disconnect, so trusting partial stdout would select a branch on a FAILED
+## probe -- the opposite of the fail-open contract (ANY probe error ->
+## 'master'). The 'if var=$(...)' reads the exit status in a condition
+## context (errexit does not kill the script on a probe failure) and
+## iterates the captured refs ONLY on success; a failure falls through to
+## the 'master' below, discarding the partial stdout. (emit exits, so a hit
+## ends the script in-loop; an empty capture yields one empty iteration that
+## cannot match.)
 want="refs/heads/${BRANCH_NAME}"
-while IFS=$'\t' read -r _ ref; do
-   if [ "${ref}" = "${want}" ]; then
-      emit "${BRANCH_NAME}" "companion branch exists in ${COMPANION_REPO}"
-   fi
-done <<< "${companion_refs}"
+if companion_refs="$(git ls-remote -- "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" 2>/dev/null)"; then
+   while IFS=$'\t' read -r _ ref; do
+      if [ "${ref}" = "${want}" ]; then
+         emit "${BRANCH_NAME}" "companion branch exists in ${COMPANION_REPO}"
+      fi
+   done <<< "${companion_refs}"
+fi
 
 emit 'master' "no companion branch '${BRANCH_NAME}' in ${COMPANION_REPO}"
