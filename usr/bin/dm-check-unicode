@@ -108,14 +108,14 @@ find_symlinks() {
       ## Normalize symlink names; the untracked symlink routine below will
       ## print names that start with "./".
       symlink="./${symlink}"
-      [ -v "seen_symlink[${symlink}]" ] && continue
+      [ -n "${seen_symlink[${symlink}]+_}" ] && continue
       seen_symlink["${symlink}"]=1
       all_symlinks+=("${symlink}")
    done
 
    ## Find untracked symlinks. Ignore .git in all subdirs.
    while IFS= read -r -d '' symlink; do
-      [ -v "seen_symlink[${symlink}]" ] && continue
+      [ -n "${seen_symlink[${symlink}]+_}" ] && continue
       seen_symlink["${symlink}"]=1
       all_symlinks+=("${symlink}")
    done < <(find "." -path '*/.git' -prune -o -type l -print0)
