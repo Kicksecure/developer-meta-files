@@ -26,13 +26,23 @@ else
 fi
 
 ## helper-scripts location: prefer HELPER_SCRIPTS_PATH (exported by the
-## derivative-maker build's help-steps during bootstrap, before
-## helper-scripts is installed); fall back to the in-tree copy. Export it so
-## run-via-helper-scripts (below) inherits this same tree instead of
+## derivative-maker build's help-steps during bootstrap, before helper-scripts
+## is installed); else the in-tree copy when present, else EMPTY (installed /usr).
+## Export it so run-via-helper-scripts (below) inherits this same tree instead of
 ## re-deriving its own. Resolved HERE, above the was_executed source, because
 ## check_runtime.bsh is located via HELPER_SCRIPTS_PATH and this script can run
 ## during the build bootstrap before helper-scripts is installed to /usr.
-[ -v HELPER_SCRIPTS_PATH ] || HELPER_SCRIPTS_PATH="${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts"
+if ! [ -v HELPER_SCRIPTS_PATH ]; then
+   ## In-tree copy (build bootstrap, before install to /usr). When that tree is
+   ## absent, leave EMPTY so the '${HELPER_SCRIPTS_PATH:-}' / '${HELPER_SCRIPTS_PATH}'
+   ## uses below resolve to the installed /usr paths, instead of sourcing/exec'ing
+   ## from a derived path that need not exist.
+   if [ -d "${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts" ]; then
+      HELPER_SCRIPTS_PATH="${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts"
+   else
+      HELPER_SCRIPTS_PATH=""
+   fi
+fi
 export HELPER_SCRIPTS_PATH
 
 ## provides was_executed
@@ -43,10 +53,23 @@ if ! declare -F was_executed >/dev/null; then
    exit 1
 fi
 
-declare -A symlink_whitelist
+grep_find_unicode_wrapper="${HELPER_SCRIPTS_PATH}/usr/bin/grep-find-unicode-wrapper"
+## run-via-helper-scripts sets HELPER_SCRIPTS_PATH + PYTHONPATH so the in-tree
+## Python helpers (here the security-hardened 'stcat') run during the build
+## bootstrap, before helper-scripts is installed. Resolved at top level, not in
+## main(), because the top-level read_link_target() uses it and may be called
+## directly when the script is sourced by a unit test.
+run_via_helper_scripts="${HELPER_SCRIPTS_PATH}/usr/bin/run-via-helper-scripts"
+
+## '-g' so these stay GLOBAL even when the script is sourced from inside a
+## function: a function-local associative array would vanish on return, and a
+## later '${arr[key]+_}' on the now-undeclared name makes bash evaluate the
+## subscript in ARITHMETIC context -- arbitrary command execution via a crafted
+## filename (e.g. 'a[$(cmd)]').
+declare -gA symlink_whitelist
 ## Detect symlinks from Git metadata. This works even when 'core.symlinks' is
 ## set to 'false', like Kicksecure sets by default.
-declare -A git_symlink_paths
+declare -gA git_symlink_paths
 
 read_link_target() {
    local path
@@ -142,15 +165,42 @@ is_binary_file() {
 ## '--null-data' unfortunately breaks '--binary-files'. Hence,
 ## binary file types need to be manually excluded.
 ##
-## '--null' NUL-separates the matched FILENAMES, and the loop is fed by process
-## substitution + a NUL-delimited read, so a filename that itself contains a
-## newline is read as ONE name (not split into two iterations, which would make
-## is_binary_file inspect the wrong fragments and drop the real offender). A
-## '$(...)' capture cannot be used here: command substitution strips NUL bytes.
-## Mirrors the untracked-symlink loop in find_symlinks.
+## '--null' NUL-separates the matched FILENAMES; the loop reads them NUL-delimited
+## from a tempfile, so a filename that itself contains a newline is read as ONE
+## name (not split into two iterations, which would make is_binary_file inspect
+## the wrong fragments and drop the real offender). A '$(...)' capture cannot be
+## used: command substitution strips NUL bytes. A tempfile, not process
+## substitution, so grep's exit code is captured: a gate that could NOT scan
+## (grep exit >1: bad regex, unreadable path) must FAIL CLOSED, never report OK
+## on an unscanned tree.
 check_missing_newline() {
    local -a grep_missing_newline_result_filtered=()
-   local file_name
+   local file_name grep_rc=0 tmp_matches
+   tmp_matches="$(mktemp)"
+   grep \
+      --recursive \
+      --binary-files=without-match \
+      --exclude='*.png' --exclude='*.jpg' --exclude='*.jpeg' \
+      --exclude='*.ico' --exclude='*.svg' --exclude='*.ai' \
+      --exclude='*.gpg' --exclude='*.kbx' --exclude='*.pf2' \
+      --exclude='*.iso' \
+      --perl-regexp --null-data --files-with-matches --invert-match --null \
+      --exclude="control.authcookie" \
+      --exclude="RecommendedTBBVersions" \
+      --exclude="qubes/qubes-template-whonix/whonix-workstation" \
+      --exclude-dir="live-build" \
+      --exclude-dir=".git" \
+      -- \
+      '\x0a$' \
+      > "${tmp_matches}" || grep_rc=$?
+
+   ## grep: 0 = files lacking a final newline exist, 1 = none (OK), >1 = scan error.
+   if [ "${grep_rc}" -gt 1 ]; then
+      safe-rm --force -- "${tmp_matches}"
+      printf '%s\n' "$0: ERROR: missing-newline scan failed (grep exit ${grep_rc}); failing closed." >&2
+      return 1
+   fi
+
    while IFS= read -r -d '' file_name ; do
       [ -z "${file_name}" ] && continue
 
@@ -168,23 +218,8 @@ check_missing_newline() {
       fi
 
       grep_missing_newline_result_filtered+=("${file_name}")
-   done < <( \
-      grep \
-         --recursive \
-         --binary-files=without-match \
-         --exclude='*.png' --exclude='*.jpg' --exclude='*.jpeg' \
-         --exclude='*.ico' --exclude='*.svg' --exclude='*.ai' \
-         --exclude='*.gpg' --exclude='*.kbx' --exclude='*.pf2' \
-         --exclude='*.iso' \
-         --perl-regexp --null-data --files-with-matches --invert-match --null \
-         --exclude="control.authcookie" \
-         --exclude="RecommendedTBBVersions" \
-         --exclude="qubes/qubes-template-whonix/whonix-workstation" \
-         --exclude-dir="live-build" \
-         --exclude-dir=".git" \
-         -- \
-         '\x0a$' \
-      || true )
+   done < "${tmp_matches}"
+   safe-rm --force -- "${tmp_matches}"
 
    if [ "${#grep_missing_newline_result_filtered[@]}" -eq "0" ]; then
       true "INFO: No missing newlines at the end of file issues found, everything is OK."
@@ -196,16 +231,81 @@ ${grep_missing_newline_result_filtered[*]}"
    return 1
 }
 
-## Unicode allow-list. KEEP at column 0 (unindented): the dist-ai
-## test_check_unicode_whitelist.sh sed-extracts '^whitelist_list=(' .. '^)' and
-## '^whitelist_pattern=' from this file's text. Indenting these (e.g. into main())
-## makes the extraction match nothing and the whitelist regression test fail.
+## Unicode allow-list: upstream / vendored files that legitimately carry non-ASCII
+## (e.g. translated manpages) and are not ours to change. A top-level global so a
+## unit test can source the script and drive check_unicode() against it.
 whitelist_list=(
    './packages/kicksecure/kicksecure-base-files/debian/copyright'
    './packages/kicksecure/helper-scripts/usr/lib/python3/dist-packages/stdisplay/tests/stdisplay.py'
    './windows/Whonix-Starter/COPYING.txt'
 )
-whitelist_pattern="($(IFS=$'\n'; printf '%s' "${whitelist_list[*]}" | sed -z 's/\n/|/g'))";
+
+## Scan for malicious / non-ASCII Unicode and report any that is not allow-listed.
+## See https://www.kicksecure.com/wiki/Unicode . 'return 1' on a finding OR a scan
+## error (fail closed); '0' when clean. Not 'exit', so the script is source-able.
+check_unicode() {
+   local grep_find_unicode_wrapper_output grep_rc=0
+   ## '--exclude=LICENSE' / '--exclude=lkrg-openrc.sh': real names carry special chars.
+   grep_find_unicode_wrapper_output="$( \
+      "${grep_find_unicode_wrapper}" \
+         --recursive \
+         --binary-files=without-match \
+         --exclude=control.authcookie \
+         --exclude=LICENSE \
+         --exclude=lkrg-openrc.sh \
+         --exclude=changelog \
+         --exclude=changelog.upstream \
+         --exclude-dir=.git \
+         -- \
+         "./" \
+      )" || grep_rc=$?
+
+   ## wrapper: 0 = matches, 1 = none (OK), >1 = scan error. A gate that could not
+   ## scan must FAIL CLOSED, never silently pass unscanned.
+   if [ "${grep_rc}" -gt 1 ]; then
+      printf '%s\n' "$0: ERROR: Unicode scan failed (exit ${grep_rc}); failing closed." >&2
+      return 1
+   fi
+   if [ -z "${grep_find_unicode_wrapper_output}" ]; then
+      true "INFO: No Unicode issues found, everything is OK."
+      return 0
+   fi
+
+   ## Drop allow-listed matches. The wrapper emits bare FILENAMES (grep -l), so
+   ## match the WHOLE line against each exact path: --fixed-strings --line-regexp,
+   ## no regex metacharacters and no substring match, so a sibling path that merely
+   ## CONTAINS an allow-listed path (e.g. '<allow-listed>.bak') is NOT dropped.
+   local -a whitelist_grep_args=()
+   local entry
+   for entry in "${whitelist_list[@]}"; do
+      whitelist_grep_args+=( --regexp="${entry}" )
+   done
+
+   local filtered_output filter_rc=0
+   filtered_output="$( printf '%s\n' "${grep_find_unicode_wrapper_output}" \
+      | grep --invert-match --line-regexp --fixed-strings "${whitelist_grep_args[@]}" )" \
+      || filter_rc=$?
+   ## invert-match: 0 = non-allow-listed hits survived, 1 = all allow-listed (OK),
+   ## >1 = grep error -> fail closed.
+   if [ "${filter_rc}" -gt 1 ]; then
+      printf '%s\n' "$0: ERROR: Unicode allow-list filter failed (exit ${filter_rc}); failing closed." >&2
+      return 1
+   fi
+   if [ -z "${filtered_output}" ]; then
+      true "INFO: No Unicode issues found, everything is OK."
+      return 0
+   fi
+
+   printf '%s\n' "${filtered_output}" >&2
+   printf '%s\n' "\
+$0: ERROR: Unicode found!
+
+See also:
+- https://www.kicksecure.com/wiki/Unicode
+- https://forums.whonix.org/t/detecting-malicious-unicode-in-source-code-and-pull-requests/13754
+"
+   return 1
+}
 
 main() {
    set -o errexit
@@ -217,12 +317,6 @@ main() {
    export LC_ALL=C
 
    true "$0: START."
-
-   grep_find_unicode_wrapper="${HELPER_SCRIPTS_PATH}/usr/bin/grep-find-unicode-wrapper"
-   ## run-via-helper-scripts sets HELPER_SCRIPTS_PATH + PYTHONPATH so the in-tree
-   ## Python helpers (here the security-hardened 'stcat') run during the
-   ## build bootstrap, before helper-scripts is installed.
-   run_via_helper_scripts="${HELPER_SCRIPTS_PATH}/usr/bin/run-via-helper-scripts"
 
    ## Sanity tests.
    test -d "${derivative_maker_source_code_dir}"
@@ -242,49 +336,12 @@ main() {
 
    find_symlinks
 
-   ## overwrite with '|| true' because `grep` exits non-zero if no match was found.
-   ##
-   ## Using because a real name contains a special character.
-   ## XXX: This is clearly a non-ideal solution but fixing this is an issue for
-   ##      whole Free and Open Source community. See also:
-   ##      https://www.kicksecure.com/wiki/Unicode
-   ##      https://forums.whonix.org/t/detecting-malicious-unicode-in-source-code-and-pull-requests/13754
-   ## --exclude=LICENSE
-   ## --exclude=lkrg-openrc.sh
-   grep_find_unicode_wrapper_output="$(\
-      "${grep_find_unicode_wrapper}" \
-         --recursive \
-         --binary-files=without-match \
-         --exclude=control.authcookie \
-         --exclude=LICENSE \
-         --exclude=lkrg-openrc.sh \
-         --exclude=changelog \
-         --exclude=changelog.upstream \
-         --exclude-dir=.git \
-         -- \
-         "./" \
-      )" \
-      || true
-
-   filtered_output=$(printf '%s\n' "${grep_find_unicode_wrapper_output}" | grep --invert-match --extended-regexp -- "${whitelist_pattern}" || true)
-
-   if [ -z "${filtered_output}" ]; then
-      true "INFO: No Unicode issues found, everything is OK."
-   else
-      printf '%s\n' "${filtered_output}" >&2
-
-      printf '%s\n' "\
-$0: ERROR: Unicode found!
-
-See also:
-- https://www.kicksecure.com/wiki/Unicode
-- https://forums.whonix.org/t/detecting-malicious-unicode-in-source-code-and-pull-requests/13754
-"
-      exit 1
-   fi
+   ## errexit aborts main (exit nonzero) if a finding or scan error is returned.
+   check_unicode
 
    ## Check for trailing spaces.
-   if grep \
+   local trailing_rc=0
+   grep \
          --line-number \
          --recursive \
          --binary-files=without-match \
@@ -295,20 +352,24 @@ See also:
          --exclude=changelog.upstream \
          --exclude-dir=.git \
          -- \
-         '[[:blank:]]$' ; then
-      true "\
-$0: ERROR: Trailing whitespaces found!"
+         '[[:blank:]]$' || trailing_rc=$?
+   ## grep: 0 = trailing whitespace found, 1 = none (OK), >1 = scan error -> fail closed.
+   if [ "${trailing_rc}" -eq 0 ]; then
+      printf '%s\n' "$0: ERROR: Trailing whitespaces found!" >&2
       exit 1
-   else
-      true "INFO: No trailing whitespace issues found, everything is OK."
+   elif [ "${trailing_rc}" -gt 1 ]; then
+      printf '%s\n' "$0: ERROR: trailing-whitespace scan failed (exit ${trailing_rc}); failing closed." >&2
+      exit 1
    fi
+   true "INFO: No trailing whitespace issues found, everything is OK."
 
    check_missing_newline
 
    ## Code duplication. Copied from helper-scripts/usr/bin/modeline-show and adapted.
    modeline_regex='\(\(vi\|[Vv]im\([<=>]\?[0-9]\+\)\?\|[[:space:]]ex\):\|\([[:space:]]\|^\)-\*-\|Local'
    modeline_regex+=' Variables:\)'
-   if grep \
+   local modeline_rc=0
+   grep \
          --line-number \
          --recursive \
          --binary-files=without-match \
@@ -316,13 +377,16 @@ $0: ERROR: Trailing whitespaces found!"
          --exclude-dir=.git \
          --exclude-dir=grml-debootstrap \
          -- \
-         "${modeline_regex}"; then
-     true "\
-$0: ERROR: Vim or Emacs modelines found!"
+         "${modeline_regex}" || modeline_rc=$?
+   ## grep: 0 = modeline found, 1 = none (OK), >1 = scan error -> fail closed.
+   if [ "${modeline_rc}" -eq 0 ]; then
+     printf '%s\n' "$0: ERROR: Vim or Emacs modelines found!" >&2
      exit 1
-   else
-     true "INFO: No Vim or Emacs modelines found, everything is OK."
+   elif [ "${modeline_rc}" -gt 1 ]; then
+     printf '%s\n' "$0: ERROR: modeline scan failed (exit ${modeline_rc}); failing closed." >&2
+     exit 1
    fi
+   true "INFO: No Vim or Emacs modelines found, everything is OK."
 
    true "$0: END."
 }
