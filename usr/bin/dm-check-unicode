@@ -1,18 +1,9 @@
-#!/bin/bash
+#!/bin/bash -e
 
 ## Copyright (C) 2022 - 2025 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
 ## See the file COPYING for copying conditions.
 
 #set -x
-set -o errexit
-set -o nounset
-set -o pipefail
-set -o errtrace
-shopt -s inherit_errexit
-shopt -s shift_verbose
-export LC_ALL=C
-
-true "$0: START."
 
 ## Do NOT --exclude-dir a regenerable tool cache (e.g. __pycache__) in any scan:
 ## the dir stays traversed, so a stray TEXT cache file is still flagged below and
@@ -38,35 +29,24 @@ fi
 ## derivative-maker build's help-steps during bootstrap, before
 ## helper-scripts is installed); fall back to the in-tree copy. Export it so
 ## run-via-helper-scripts (below) inherits this same tree instead of
-## re-deriving its own.
+## re-deriving its own. Resolved HERE, above the was_executed source, because
+## check_runtime.bsh is located via HELPER_SCRIPTS_PATH and this script can run
+## during the build bootstrap before helper-scripts is installed to /usr.
 [ -v HELPER_SCRIPTS_PATH ] || HELPER_SCRIPTS_PATH="${derivative_maker_source_code_dir}/packages/kicksecure/helper-scripts"
 export HELPER_SCRIPTS_PATH
-grep_find_unicode_wrapper="${HELPER_SCRIPTS_PATH}/usr/bin/grep-find-unicode-wrapper"
-## run-via-helper-scripts sets HELPER_SCRIPTS_PATH + PYTHONPATH so the in-tree
-## Python helpers (here the security-hardened 'stcat') run during the
-## build bootstrap, before helper-scripts is installed.
-run_via_helper_scripts="${HELPER_SCRIPTS_PATH}/usr/bin/run-via-helper-scripts"
 
-## Sanity tests.
-test -d "${derivative_maker_source_code_dir}"
-test -x "${grep_find_unicode_wrapper}"
-test -x "${run_via_helper_scripts}"
-
-## Need to 'cd' for relative paths.
-cd -- "${derivative_maker_source_code_dir}"
+## provides was_executed
+# shellcheck source=../../../helper-scripts/usr/libexec/helper-scripts/check_runtime.bsh
+source "${HELPER_SCRIPTS_PATH:-}"/usr/libexec/helper-scripts/check_runtime.bsh || true
+if ! declare -F was_executed >/dev/null; then
+   printf '%s\n' "$0: ERROR: cannot source check_runtime.bsh!" >&2
+   exit 1
+fi
 
 declare -A symlink_whitelist
-
-symlink_whitelist["./qubes/qubes-template-whonix/whonix-workstation"]="whonix-gateway"
-
 ## Detect symlinks from Git metadata. This works even when 'core.symlinks' is
 ## set to 'false', like Kicksecure sets by default.
 declare -A git_symlink_paths
-git_ls_files_stage="$(git ls-files --recurse-submodules --stage)"
-while IFS=$'\t' read -r git_index_meta git_symlink_path; do
-   [ "${git_index_meta%% *}" = "120000" ] || continue
-   git_symlink_paths["${git_symlink_path}"]=1
-done <<< "${git_ls_files_stage}"
 
 read_link_target() {
    local path
@@ -138,76 +118,6 @@ find_symlinks() {
    fi
 }
 
-find_symlinks
-
-## overwrite with '|| true' because `grep` exits non-zero if no match was found.
-##
-## Using because a real name contains a special character.
-## XXX: This is clearly a non-ideal solution but fixing this is an issue for
-##      whole Free and Open Source community. See also:
-##      https://www.kicksecure.com/wiki/Unicode
-##      https://forums.whonix.org/t/detecting-malicious-unicode-in-source-code-and-pull-requests/13754
-## --exclude=LICENSE
-## --exclude=lkrg-openrc.sh
-grep_find_unicode_wrapper_output="$(\
-   "${grep_find_unicode_wrapper}" \
-      --recursive \
-      --binary-files=without-match \
-      --exclude=control.authcookie \
-      --exclude=LICENSE \
-      --exclude=lkrg-openrc.sh \
-      --exclude=changelog \
-      --exclude=changelog.upstream \
-      --exclude-dir=.git \
-      -- \
-      "./" \
-   )" \
-   || true
-
-whitelist_list=(
-   './packages/kicksecure/kicksecure-base-files/debian/copyright'
-   './packages/kicksecure/helper-scripts/usr/lib/python3/dist-packages/stdisplay/tests/stdisplay.py'
-   './windows/Whonix-Starter/COPYING.txt'
-)
-whitelist_pattern="($(IFS=$'\n'; printf '%s' "${whitelist_list[*]}" | sed -z 's/\n/|/g'))";
-
-filtered_output=$(printf '%s\n' "${grep_find_unicode_wrapper_output}" | grep --invert-match --extended-regexp -- "${whitelist_pattern}" || true)
-
-if [ -z "${filtered_output}" ]; then
-   true "INFO: No Unicode issues found, everything is OK."
-else
-   printf '%s\n' "${filtered_output}" >&2
-
-   printf '%s\n' "\
-$0: ERROR: Unicode found!
-
-See also:
-- https://www.kicksecure.com/wiki/Unicode
-- https://forums.whonix.org/t/detecting-malicious-unicode-in-source-code-and-pull-requests/13754
-"
-   exit 1
-fi
-
-## Check for trailing spaces.
-if grep \
-      --line-number \
-      --recursive \
-      --binary-files=without-match \
-      --exclude=control.authcookie \
-      --exclude=LICENSE \
-      --exclude=lkrg-openrc.sh \
-      --exclude=changelog \
-      --exclude=changelog.upstream \
-      --exclude-dir=.git \
-      -- \
-      '[[:blank:]]$' ; then
-   true "\
-$0: ERROR: Trailing whitespaces found!"
-   exit 1
-else
-   true "INFO: No trailing whitespace issues found, everything is OK."
-fi
-
 ## True when the file holds a NUL byte, i.e. binary content. The missing-newline
 ## check below uses grep --null-data, which defeats grep's own --binary-files (see
 ## the note there), so a binary file with no trailing newline -- e.g. a build-cache
@@ -231,93 +141,189 @@ is_binary_file() {
 ##
 ## '--null-data' unfortunately breaks '--binary-files'. Hence,
 ## binary file types need to be manually excluded.
-grep_missing_newline_result_raw="$( \
-   grep \
-      --recursive \
-      --binary-files=without-match \
-      --exclude='*.png' --exclude='*.jpg' --exclude='*.jpeg' \
-      --exclude='*.ico' --exclude='*.svg' --exclude='*.ai' \
-      --exclude='*.gpg' --exclude='*.kbx' --exclude='*.pf2' \
-      --exclude='*.iso' \
-      --perl-regexp --null-data --files-with-matches --invert-match \
-      --exclude="control.authcookie" \
-      --exclude="RecommendedTBBVersions" \
-      --exclude="qubes/qubes-template-whonix/whonix-workstation" \
-      --exclude-dir="live-build" \
-      --exclude-dir=".git" \
-      -- \
-      '\x0a$'
-   )" \
-   || true
+##
+## '--null' NUL-separates the matched FILENAMES, and the loop is fed by process
+## substitution + a NUL-delimited read, so a filename that itself contains a
+## newline is read as ONE name (not split into two iterations, which would make
+## is_binary_file inspect the wrong fragments and drop the real offender). A
+## '$(...)' capture cannot be used here: command substitution strips NUL bytes.
+## Mirrors the untracked-symlink loop in find_symlinks.
+check_missing_newline() {
+   local -a grep_missing_newline_result_filtered=()
+   local file_name
+   while IFS= read -r -d '' file_name ; do
+      [ -z "${file_name}" ] && continue
 
-true "grep_missing_newline_result_raw:
-${grep_missing_newline_result_raw}"
+      ## Skip git-tracked symlinks. 'git ls-files' paths have no './' prefix,
+      ## matching grep's output here.
+      if [ -n "${git_symlink_paths[${file_name}]+_}" ]; then
+         continue
+      fi
 
-grep_missing_newline_result_filtered=()
+      ## Skip binary files: --null-data above cannot honor --binary-files, so a
+      ## binary file with no trailing newline would be reported here. Newline-at-EOF
+      ## is a text-only concern.
+      if is_binary_file "${file_name}"; then
+         continue
+      fi
 
-## grep --files-with-matches prints one filename per line; iterate
-## line by line via while-read so paths containing spaces are not
-## split into multiple fake "files" (the prior `for ... in $var`
-## form word-split on every whitespace character).
-while IFS= read -r file_name ; do
-   [ -z "${file_name}" ] && continue
+      grep_missing_newline_result_filtered+=("${file_name}")
+   done < <( \
+      grep \
+         --recursive \
+         --binary-files=without-match \
+         --exclude='*.png' --exclude='*.jpg' --exclude='*.jpeg' \
+         --exclude='*.ico' --exclude='*.svg' --exclude='*.ai' \
+         --exclude='*.gpg' --exclude='*.kbx' --exclude='*.pf2' \
+         --exclude='*.iso' \
+         --perl-regexp --null-data --files-with-matches --invert-match --null \
+         --exclude="control.authcookie" \
+         --exclude="RecommendedTBBVersions" \
+         --exclude="qubes/qubes-template-whonix/whonix-workstation" \
+         --exclude-dir="live-build" \
+         --exclude-dir=".git" \
+         -- \
+         '\x0a$' \
+      || true )
 
-   ## git style symlinks actually not allowed.
-#    if [ "$file_name" = "packages/kicksecure/helper-scripts/usr/bin/append-once" ]; then
-#       size="$(stat -c '%s' -- "$file_name")"
-#       if [ "$size" = "6" ]; then
-#          continue
-#       fi
-#    fi
-#    if [ "$file_name" = "packages/kicksecure/helper-scripts/usr/bin/overwrite" ]; then
-#       size="$(stat -c '%s' -- "$file_name")"
-#       ## Coincidentally also 6 bytes size.
-#       if [ "$size" = "6" ]; then
-#          continue
-#       fi
-#    fi
-
-   ## Skip git-tracked symlinks. 'git ls-files' paths have no './' prefix,
-   ## matching grep's output here.
-   if [ -n "${git_symlink_paths[${file_name}]+_}" ]; then
-      continue
+   if [ "${#grep_missing_newline_result_filtered[@]}" -eq "0" ]; then
+      true "INFO: No missing newlines at the end of file issues found, everything is OK."
+      return 0
    fi
 
-   ## Skip binary files: --null-data above cannot honor --binary-files, so a
-   ## binary file with no trailing newline would be reported here. Newline-at-EOF
-   ## is a text-only concern.
-   if is_binary_file "${file_name}"; then
-      continue
-   fi
-
-   grep_missing_newline_result_filtered+=("${file_name}")
-done <<< "${grep_missing_newline_result_raw}"
-
-if [ "${#grep_missing_newline_result_filtered[@]}" -eq "0" ]; then
-   true "INFO: No missing newlines at the end of file issues found, everything is OK."
-else
    printf '%s\n' "$0: ERROR: Missing newlines at the end of file found! grep_missing_newline_result_filtered:
 ${grep_missing_newline_result_filtered[*]}"
-   exit 1
-fi
+   return 1
+}
 
-## Code duplication. Copied from helper-scripts/usr/bin/modeline-show and adapted.
-modeline_regex='\(\(vi\|[Vv]im\([<=>]\?[0-9]\+\)\?\|[[:space:]]ex\):\|\([[:space:]]\|^\)-\*-\|Local'
-modeline_regex+=' Variables:\)'
-if grep \
-      --line-number \
-      --recursive \
-      --binary-files=without-match \
-      --exclude=dm-check-unicode \
-      --exclude-dir=.git \
-      --exclude-dir=grml-debootstrap \
-      -- \
-      "${modeline_regex}"; then
-  true "\
+main() {
+   set -o errexit
+   set -o nounset
+   set -o pipefail
+   set -o errtrace
+   shopt -s inherit_errexit
+   shopt -s shift_verbose
+   export LC_ALL=C
+
+   true "$0: START."
+
+   grep_find_unicode_wrapper="${HELPER_SCRIPTS_PATH}/usr/bin/grep-find-unicode-wrapper"
+   ## run-via-helper-scripts sets HELPER_SCRIPTS_PATH + PYTHONPATH so the in-tree
+   ## Python helpers (here the security-hardened 'stcat') run during the
+   ## build bootstrap, before helper-scripts is installed.
+   run_via_helper_scripts="${HELPER_SCRIPTS_PATH}/usr/bin/run-via-helper-scripts"
+
+   ## Sanity tests.
+   test -d "${derivative_maker_source_code_dir}"
+   test -x "${grep_find_unicode_wrapper}"
+   test -x "${run_via_helper_scripts}"
+
+   ## Need to 'cd' for relative paths.
+   cd -- "${derivative_maker_source_code_dir}"
+
+   symlink_whitelist["./qubes/qubes-template-whonix/whonix-workstation"]="whonix-gateway"
+
+   git_ls_files_stage="$(git ls-files --recurse-submodules --stage)"
+   while IFS=$'\t' read -r git_index_meta git_symlink_path; do
+      [ "${git_index_meta%% *}" = "120000" ] || continue
+      git_symlink_paths["${git_symlink_path}"]=1
+   done <<< "${git_ls_files_stage}"
+
+   find_symlinks
+
+   ## overwrite with '|| true' because `grep` exits non-zero if no match was found.
+   ##
+   ## Using because a real name contains a special character.
+   ## XXX: This is clearly a non-ideal solution but fixing this is an issue for
+   ##      whole Free and Open Source community. See also:
+   ##      https://www.kicksecure.com/wiki/Unicode
+   ##      https://forums.whonix.org/t/detecting-malicious-unicode-in-source-code-and-pull-requests/13754
+   ## --exclude=LICENSE
+   ## --exclude=lkrg-openrc.sh
+   grep_find_unicode_wrapper_output="$(\
+      "${grep_find_unicode_wrapper}" \
+         --recursive \
+         --binary-files=without-match \
+         --exclude=control.authcookie \
+         --exclude=LICENSE \
+         --exclude=lkrg-openrc.sh \
+         --exclude=changelog \
+         --exclude=changelog.upstream \
+         --exclude-dir=.git \
+         -- \
+         "./" \
+      )" \
+      || true
+
+   whitelist_list=(
+      './packages/kicksecure/kicksecure-base-files/debian/copyright'
+      './packages/kicksecure/helper-scripts/usr/lib/python3/dist-packages/stdisplay/tests/stdisplay.py'
+      './windows/Whonix-Starter/COPYING.txt'
+   )
+   whitelist_pattern="($(IFS=$'\n'; printf '%s' "${whitelist_list[*]}" | sed -z 's/\n/|/g'))";
+
+   filtered_output=$(printf '%s\n' "${grep_find_unicode_wrapper_output}" | grep --invert-match --extended-regexp -- "${whitelist_pattern}" || true)
+
+   if [ -z "${filtered_output}" ]; then
+      true "INFO: No Unicode issues found, everything is OK."
+   else
+      printf '%s\n' "${filtered_output}" >&2
+
+      printf '%s\n' "\
+$0: ERROR: Unicode found!
+
+See also:
+- https://www.kicksecure.com/wiki/Unicode
+- https://forums.whonix.org/t/detecting-malicious-unicode-in-source-code-and-pull-requests/13754
+"
+      exit 1
+   fi
+
+   ## Check for trailing spaces.
+   if grep \
+         --line-number \
+         --recursive \
+         --binary-files=without-match \
+         --exclude=control.authcookie \
+         --exclude=LICENSE \
+         --exclude=lkrg-openrc.sh \
+         --exclude=changelog \
+         --exclude=changelog.upstream \
+         --exclude-dir=.git \
+         -- \
+         '[[:blank:]]$' ; then
+      true "\
+$0: ERROR: Trailing whitespaces found!"
+      exit 1
+   else
+      true "INFO: No trailing whitespace issues found, everything is OK."
+   fi
+
+   check_missing_newline
+
+   ## Code duplication. Copied from helper-scripts/usr/bin/modeline-show and adapted.
+   modeline_regex='\(\(vi\|[Vv]im\([<=>]\?[0-9]\+\)\?\|[[:space:]]ex\):\|\([[:space:]]\|^\)-\*-\|Local'
+   modeline_regex+=' Variables:\)'
+   if grep \
+         --line-number \
+         --recursive \
+         --binary-files=without-match \
+         --exclude=dm-check-unicode \
+         --exclude-dir=.git \
+         --exclude-dir=grml-debootstrap \
+         -- \
+         "${modeline_regex}"; then
+     true "\
 $0: ERROR: Vim or Emacs modelines found!"
-  exit 1
-else
-  true "INFO: No Vim or Emacs modelines found, everything is OK."
-fi
+     exit 1
+   else
+     true "INFO: No Vim or Emacs modelines found, everything is OK."
+   fi
 
-true "$0: END."
+   true "$0: END."
+}
+
+## Only auto-run when executed, not when sourced (unit tests source it).
+if was_executed "${BASH_SOURCE[0]}"; then
+   main "$@"
+fi
