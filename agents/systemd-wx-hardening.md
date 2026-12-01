@@ -179,3 +179,53 @@ escalates+runs under the hardened unit. A GUI/Wayland daemon additionally: prove
 it RENDERS -- actually maps a window or popup/menu SURFACE -- not merely that it
 reaches active; a tray icon maps no surface, so a daemon can "start" green yet
 SIGSYS-die on first draw (see the EPERM subsection above).
+
+## systemd --user units: mount-namespacing needs unprivileged userns
+
+The W^X seccomp/prctl block (`MemoryDenyWriteExecute`, `SystemCallFilter`,
+`LockPersonality`, `SystemCallArchitectures`, `NoNewPrivileges`, `Restrict*`) is
+userns-INDEPENDENT and always applies. The filesystem/kernel directives are NOT:
+
+- `ProtectSystem=`, `ReadOnlyPaths=`, `NoExecPaths=`, `ProtectHome=`, `PrivateTmp=`,
+  `ProtectKernelTunables=`/`Logs=`/`ControlGroups=` remount parts of the fs, needing a
+  MOUNT namespace. In a `systemd --user` unit an unprivileged manager can build one only
+  by first entering a USER namespace, so systemd IMPLICITLY enables `PrivateUsers=self`
+  for these -- which needs unprivileged userns in the kernel. systemd.exec(5): "These
+  options are only available for system services, or for services running in per-user
+  instances of the service manager ... in which case PrivateUsers= is implicitly enabled
+  (requires unprivileged user namespaces support to be enabled in the kernel via the
+  kernel.unprivileged_userns_clone= sysctl)."
+  https://www.freedesktop.org/software/systemd/man/257/systemd.exec.html
+- Implicit PrivateUsers for user units is systemd v254+ (`exec_invoke` ->
+  `exec_context_need_unprivileged_private_users`, src/core/exec-invoke.c). v252 (bookworm)
+  does NOT do it, so these directives were silent no-ops in a user unit there.
+- When unprivileged userns is unavailable the self-bind-remount options are GRACEFULLY
+  SKIPPED, not failed (systemd.exec(5): "many of these sandboxing features are gracefully
+  turned off on systems where the underlying" mechanism is missing; src/core/namespace.c
+  returns -ENOANO and `insist_on_sandboxing()` is false -> continue). So a restricted guest
+  gets a SILENT no-op, a false-hardening-claim risk, not a crash. `ProtectProc=` is
+  unsupported entirely in per-user instances.
+- `systemd-nsresourced`/`systemd-mountfsd` (v256+, NEWS) delegate a UID/GID RANGE, but the
+  unprivileged client still creates the userns itself -- they do NOT bypass a userns
+  restriction (`kernel.unprivileged_userns_clone=0`, `user.max_user_namespaces=0`, or
+  Ubuntu's `apparmor_restrict_unprivileged_userns`). https://github.com/systemd/systemd/blob/v256/NEWS
+- A `systemd-run --user` probe on a host that ALLOWS userns proves nothing about a guest
+  that RESTRICTS it; verify on the real target.
+
+Kicksecure measured (trixie, systemd 257, kernel 6.12): unprivileged userns is ENABLED
+(`/usr/lib/sysctl.d/50-bubblewrap.conf` sets `kernel.unprivileged_userns_clone=1`;
+security-misc leaves `user.max_user_namespaces`/`unprivileged_userns_clone` commented out;
+`apparmor_restrict_unprivileged_userns` is absent -- not present on the Debian kernel, it is
+Ubuntu-specific). So the mount-ns directives ENFORCE. Live differential on a trixie/257
+host: `systemd-run --user -p ProtectSystem=full` runs the payload in a NEW user namespace
+(`uid_map` "1001 1001 1") with `/usr` remounted read-only (touch -> EROFS); without the
+directive the payload stays in the init userns and `/usr` is merely permission-denied.
+`systemd-analyze --user security` does NOT reflect the implicit PrivateUsers (it reads the
+static config), only the runtime `uid_map` does.
+
+- To make the dependency FAIL-LOUD instead of a silent no-op on a userns-restricted guest,
+  set `PrivateUsers=yes` explicitly (self-map is already what runs, so no GUI change where
+  userns is available). Tradeoff: a restricted guest then FAILS the unit (a `Restart=always`
+  GUI message daemon restart-loops, no messages) instead of degrading to W^X-only -- so it
+  is left IMPLICIT on msgcollector-gui.service (userns is a Kicksecure default); revisit if a
+  flavor restricts userns.
