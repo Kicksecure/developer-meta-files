@@ -96,14 +96,16 @@ esac
 ## error: by design (see header) ANY probe failure -- a transient network
 ## error included -- falls through to 'master', never reddening this
 ## unrelated job.
-## No --heads/--branches: the explicit refs/heads/ refspec already scopes the
-## query to that one branch, and --branches (the modern spelling of --heads) is
-## unknown to git < 2.46, so it errors on older container images (debian
-## oldstable, ubuntu 22.04/24.04) and -- errors being swallowed to 'master' by
-## design -- silently defeats companion resolution there.
-if git ls-remote --exit-code -- \
-      "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" \
-      > /dev/null 2>&1
+## No --heads/--branches: --branches (the modern spelling of --heads) is unknown to
+## git < 2.46 and errors on old container images (debian oldstable, ubuntu 22.04/24.04),
+## where -- errors swallowed to 'master' by design -- it would silently defeat resolution.
+## Without it, ls-remote's <pattern> is NOT a scoped refspec: it tail-matches at any '/'
+## boundary across ALL ref namespaces, so a tag refs/tags/refs/heads/<b>, a nested branch,
+## or a glob metacharacter in <b> would false-positive. Require an EXACT refs/heads/<b>
+## line in the output (awk field compare), never a bare zero-exit probe. A probe error
+## yields no stdout, so awk exits nonzero and the fail-open fallthrough to 'master' holds.
+if git ls-remote -- "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" 2>/dev/null \
+      | awk -v ref="refs/heads/${BRANCH_NAME}" '$2 == ref { found = 1 } END { exit !found }'
 then
    emit "${BRANCH_NAME}" "companion branch exists in ${COMPANION_REPO}"
 fi
