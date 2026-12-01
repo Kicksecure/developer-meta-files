@@ -102,12 +102,33 @@ esac
 ## Without it, ls-remote's <pattern> is NOT a scoped refspec: it tail-matches at any '/'
 ## boundary across ALL ref namespaces, so a tag refs/tags/refs/heads/<b>, a nested branch,
 ## or a glob metacharacter in <b> would false-positive. Require an EXACT refs/heads/<b>
-## line in the output (awk field compare), never a bare zero-exit probe. A probe error
-## yields no stdout, so awk exits nonzero and the fail-open fallthrough to 'master' holds.
-if git ls-remote -- "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" 2>/dev/null \
-      | awk -v ref="refs/heads/${BRANCH_NAME}" '$2 == ref { found = 1 } END { exit !found }'
-then
-   emit "${BRANCH_NAME}" "companion branch exists in ${COMPANION_REPO}"
-fi
+## line in the output, never a bare zero-exit probe.
+##
+## The compare is pure bash, not awk, for two reasons:
+##   * awk is an EXTERNAL dependency. Fedora 42+ base images ship no awk,
+##     and the installer-cli build lanes install only 'git ca-certificates';
+##     'awk: command not found' (127) is a nonzero pipe under pipefail,
+##     which fails OPEN to 'master' and silently defeats resolution even
+##     when the companion branch exists.
+##   * 'awk -v ref=...' C-unescapes its value (as git wildmatch unescapes
+##     the <pattern>), so a backslash in BRANCH_NAME could unescape the
+##     compare target into a DIFFERENT ref that ls-remote returned and
+##     false-positive, emitting an invalid ref instead of falling to
+##     'master'. A byte-exact bash compare keeps the raw name.
+##
+## ls-remote output is '<sha>\t<ref>'; split on TAB and compare the second
+## field exactly. Capture to a var, never pipe-to-while: a flag set inside
+## a piped 'while' is lost to the subshell. '|| true' preserves fail-open:
+## ANY probe error (network, missing repo) yields no lines -> no match ->
+## the fallthrough to 'master' below holds. (emit exits, so a hit ends the
+## script in-loop; an empty capture yields one empty iteration that cannot
+## match.)
+companion_refs="$(git ls-remote -- "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" 2>/dev/null || true)"
+want="refs/heads/${BRANCH_NAME}"
+while IFS=$'\t' read -r _ ref; do
+   if [ "${ref}" = "${want}" ]; then
+      emit "${BRANCH_NAME}" "companion branch exists in ${COMPANION_REPO}"
+   fi
+done <<< "${companion_refs}"
 
 emit 'master' "no companion branch '${BRANCH_NAME}' in ${COMPANION_REPO}"
