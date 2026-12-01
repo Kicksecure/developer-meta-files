@@ -173,54 +173,72 @@ sbom_archive_one() {
    local source_date_epoch="$7"
    local archive_dir="$8"
 
-   local root_dir serial timestamp out stage_dir stage_out
-   root_dir="$(mktemp --directory)"
-   sbom_archive_apt_root "${repo_dir}" "${codename}" "${root_dir}"
+   local root_dir serial timestamp out stage_dir stage_out rc message
 
+   ## serial/timestamp/out first: cheap, and a failure here leaks no temp tree.
    serial="$(sbom_archive_serial "${name}" "${version}" "${pkg_arch}")"
    timestamp="$(date --utc --date="@${source_date_epoch}" +%Y-%m-%dT%H:%M:%SZ)"
-
    ## Filename follows .deb convention (epoch stripped); the pkglist keeps the FULL version
    ## (with epoch) so it matches the reprepro index exactly.
    out="${archive_dir}/${name}_${version##*:}_${pkg_arch}.cdx.json"
 
-   ## Generate into a STAGING dir outside the archive, validate, then move into place.
-   ## debsbom opens its destination before serialization, so a failed or interrupted write
-   ## leaves an empty/partial file there; writing straight into archive_dir would let a
-   ## later run's 'git add --all' commit that unvalidated residue. A mktemp staging tree
-   ## keeps a crash's partial output out of the archive entirely.
-   stage_dir="$(mktemp --directory)"
+   ## Generate into a STAGING tree, validate, then publish atomically. debsbom opens its
+   ## destination before serialization, so a failed or interrupted write leaves an
+   ## empty/partial file there; staging keeps that out of the archive until a validated
+   ## SBOM is ready. Stage UNDER archive_dir: a subdir is always on the archive's own
+   ## filesystem, so the final publish is a same-fs rename(2) -- atomic, never a cross-fs
+   ## copy+unlink an interrupt could truncate (which would destroy an existing valid SBOM
+   ## and leave partial residue at the final path). The apt-root nests in the SAME tree so
+   ## one cleanup frees both. The '.dm-sbom-stage.*' name is what sbom_archive_commit sweeps
+   ## before 'git add', so a hard-killed run's residue inside the archive is never committed.
+   mkdir --parents -- "${archive_dir}"
+   stage_dir="$(mktemp --directory --tmpdir="${archive_dir}" .dm-sbom-stage.XXXXXXXX)"
+   root_dir="${stage_dir}/aptroot"
+   mkdir --parents -- "${root_dir}"
+   sbom_archive_apt_root "${repo_dir}" "${codename}" "${root_dir}"
    stage_out="${stage_dir}/sbom.cdx.json"
-   ## debsbom appends '.cdx.json' to --out, so strip it. The pkglist line debsbom reads
-   ## from stdin is 'name version arch'.
-   printf '%s\n' "${name} ${version} ${pkg_arch}" \
-      | debsbom generate \
-           --from-pkglist \
-           --root "${root_dir}" \
-           --sbom-type cdx \
-           --cdx-serialnumber "${serial}" \
-           --timestamp "${timestamp}" \
-           --distro-arch "${distro_arch}" \
-           --out "${stage_out%.cdx.json}"
 
-   safe-rm --recursive --force -- "${root_dir}"
-
-   ## Resolution guard: an SBOM whose components carry no content hashes means debsbom did
-   ## not find the package in the index (a name/version/arch mismatch). debsbom only WARNS
-   ## in that case, so without this check Track B would silently archive a hash-less record
-   ## that defeats its own purpose. Fail loud instead.
-   if ! jq --exit-status '[.components[]? | select((.hashes // []) | length > 0)] | length > 0' \
+   ## Single-exit error handling: each fallible step sets rc+message and the ladder stops at
+   ## the first failure; cleanup then runs EXACTLY once below. No trap -- under the caller's
+   ## 'set -o errtrace' a RETURN/ERR trap is inherited by nested calls (sbom_archive_apt_root,
+   ## the command substitutions above) and would wipe the stage mid-run, while an EXIT trap
+   ## would clobber the caller's own. Each condition is a pipeline or a single command, so
+   ## errexit is suspended cleanly for the test and pipefail still surfaces debsbom's status
+   ## (not the LHS-of-|| function-body landmine). debsbom appends '.cdx.json' to --out, so
+   ## strip it; the pkglist line read from stdin is 'name version arch'. The resolution guard
+   ## (jq) rejects a hash-less SBOM -- debsbom only WARNS on a name/version/arch mismatch, so
+   ## without it Track B would silently archive a useless record. 'mv --no-target-directory'
+   ## makes a non-regular file already at ${out} an ERROR, not a destination to move INTO
+   ## (which would escape the archive tree while still reporting the ${out} path).
+   rc=0
+   message=""
+   if ! printf '%s\n' "${name} ${version} ${pkg_arch}" \
+         | debsbom generate \
+              --from-pkglist \
+              --root "${root_dir}" \
+              --sbom-type cdx \
+              --cdx-serialnumber "${serial}" \
+              --timestamp "${timestamp}" \
+              --distro-arch "${distro_arch}" \
+              --out "${stage_out%.cdx.json}"; then
+      rc=1
+      message="debsbom generate failed for '${name} ${version} ${pkg_arch}'"
+   elif ! jq --exit-status \
+         '[.components[]? | select((.hashes // []) | length > 0)] | length > 0' \
          "${stage_out}" >/dev/null; then
-      safe-rm --recursive --force -- "${stage_dir}"
-      printf '%s\n' \
-         "ERROR: sbom_archive_one: '${name} ${version} ${pkg_arch}' did not resolve in the reprepro index (no hashes); unresolved SBOM discarded." >&2
-      return 1
+      rc=1
+      message="'${name} ${version} ${pkg_arch}' did not resolve in the reprepro index (no hashes); unresolved SBOM discarded"
+   elif ! mv --no-target-directory -- "${stage_out}" "${out}"; then
+      rc=1
+      message="could not publish the SBOM to '${out}' (a non-regular file may already be there)"
    fi
 
-   ## Only a validated SBOM reaches the archive.
-   mkdir --parents -- "${archive_dir}"
-   mv -- "${stage_out}" "${out}"
    safe-rm --recursive --force -- "${stage_dir}"
+
+   if [ "${rc}" -ne 0 ]; then
+      printf '%s\n' "ERROR: sbom_archive_one: ${message}." >&2
+      return 1
+   fi
    printf '%s\n' "${out}"
 }
 
@@ -232,6 +250,14 @@ sbom_archive_commit() {
    local message="$2"
 
    mkdir --parents -- "${archive_dir}"
+   ## Drop staging residue a hard-killed run may have left inside the archive, so it can
+   ## never be committed. sbom_archive_one removes its own staging on every normal and error
+   ## path; this covers only a SIGKILL/power-loss between stage creation and that cleanup.
+   local stale
+   for stale in "${archive_dir}"/.dm-sbom-stage.*; do
+      [ -e "${stale}" ] || continue
+      safe-rm --recursive --force -- "${stale}"
+   done
    if [ ! -d "${archive_dir}/.git" ]; then
       git -C "${archive_dir}" init --quiet
    fi
