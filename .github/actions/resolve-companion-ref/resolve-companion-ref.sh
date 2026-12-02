@@ -96,11 +96,47 @@ esac
 ## error: by design (see header) ANY probe failure -- a transient network
 ## error included -- falls through to 'master', never reddening this
 ## unrelated job.
-if git ls-remote --exit-code --branches -- \
-      "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" \
-      > /dev/null 2>&1
-then
-   emit "${BRANCH_NAME}" "companion branch exists in ${COMPANION_REPO}"
+## No --heads/--branches: --branches (the modern spelling of --heads) is unknown to
+## git < 2.46 and errors on old container images (debian oldstable, ubuntu 22.04/24.04),
+## where -- errors swallowed to 'master' by design -- it would silently defeat resolution.
+## Without it, ls-remote's <pattern> is NOT a scoped refspec: it tail-matches at any '/'
+## boundary across ALL ref namespaces, so a tag refs/tags/refs/heads/<b>, a nested branch,
+## or a glob metacharacter in <b> would false-positive. Require an EXACT refs/heads/<b>
+## line in the output, never a bare zero-exit probe.
+##
+## The compare is pure bash, not awk, for two reasons:
+##   * awk is an EXTERNAL dependency. Fedora 42+ base images ship no awk,
+##     and the installer-cli build lanes install only 'git ca-certificates';
+##     'awk: command not found' (127) is a nonzero pipe under pipefail,
+##     which fails OPEN to 'master' and silently defeats resolution even
+##     when the companion branch exists.
+##   * 'awk -v ref=...' C-unescapes its value (as git wildmatch unescapes
+##     the <pattern>), so a backslash in BRANCH_NAME could unescape the
+##     compare target into a DIFFERENT ref that ls-remote returned and
+##     false-positive, emitting an invalid ref instead of falling to
+##     'master'. A byte-exact bash compare keeps the raw name.
+##
+## ls-remote output is '<sha>\t<ref>'; split on TAB and compare the second
+## field exactly. Capture to a var, never pipe-to-while: a flag set inside
+## a piped 'while' is lost to the subshell.
+##
+## Gate the match on ls-remote's EXIT STATUS, not just its stdout: git can
+## print matched refs and THEN exit nonzero on a mid-stream transport
+## disconnect, so trusting partial stdout would select a branch on a FAILED
+## probe -- the opposite of the fail-open contract (ANY probe error ->
+## 'master'). The 'if var=$(...)' reads the exit status in a condition
+## context (errexit does not kill the script on a probe failure) and
+## iterates the captured refs ONLY on success; a failure falls through to
+## the 'master' below, discarding the partial stdout. (emit exits, so a hit
+## ends the script in-loop; an empty capture yields one empty iteration that
+## cannot match.)
+want="refs/heads/${BRANCH_NAME}"
+if companion_refs="$(git ls-remote -- "${COMPANION_REMOTE_URL}" "refs/heads/${BRANCH_NAME}" 2>/dev/null)"; then
+   while IFS=$'\t' read -r _ ref; do
+      if [ "${ref}" = "${want}" ]; then
+         emit "${BRANCH_NAME}" "companion branch exists in ${COMPANION_REPO}"
+      fi
+   done <<< "${companion_refs}"
 fi
 
 emit 'master' "no companion branch '${BRANCH_NAME}' in ${COMPANION_REPO}"

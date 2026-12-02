@@ -59,7 +59,15 @@ DM_GITLAB_DEV=''
 ## BEGIN Initialization functions {
 
 check_prerequisites() {
-   local empty_directories cache_dirs
+   local empty_directories
+
+   ## check_prerequisites runs before main() parses args, so reuse parse_args --
+   ## the SINGLE real parser -- to learn whether this is a --dry-run invocation. A
+   ## blanket argv scan would over-detect a --dry-run token sitting AFTER the target
+   ## (parse_args breaks at the first positional and does not treat it as dry-run),
+   ## running the cleaner in dry mode on a live run. parse_args only reads "$@" into
+   ## parsed_* globals and main re-runs it, so calling it here is idempotent.
+   parse_args "$@"
 
    if ! test -d "${derivative_maker_source_code_dir}"; then
       printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' does not exist or is not a directory."
@@ -74,31 +82,27 @@ check_prerequisites() {
    fi
 
    test -x "${MYDIR}/dm-check-unicode"
+   test -x "${MYDIR}/dm-clean-regenerable-caches"
 
    has safe-rm
    has sq-git
    has append
    has overwrite
 
-   if ! "${MYDIR}/dm-check-unicode"; then
-      printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains Unicode or is mislocated."
-      exit 1
+   ## Clear regenerable tool caches (__pycache__/.mypy_cache/.pytest_cache)
+   ## BEFORE the content check. A stray TEXT cache file (e.g. .mypy_cache/*.json
+   ## lacking a trailing newline) would otherwise FATAL dm-check-unicode, and a
+   ## __pycache__ dir would FATAL packaging -- forcing a manual pre-clean on
+   ## every run. The helper removes ONLY untracked cache dirs (a tracked one
+   ## FATALs there); '--dry-run' mutates nothing.
+   if [ "${parsed_dry_run}" = 'true' ]; then
+      "${MYDIR}/dm-clean-regenerable-caches" --dry-run -- "${derivative_maker_source_code_dir}"
+   else
+      "${MYDIR}/dm-clean-regenerable-caches" -- "${derivative_maker_source_code_dir}"
    fi
 
-   cache_dirs="$(
-      find "${derivative_maker_source_code_dir}" \
-      -not -ipath '*/.git/*' \
-      -type d \
-      \( \
-      -name '.pytest_cache' -o \
-      -name '.mypy_cache'   -o \
-      -name '__pycache__' \
-      \)
-   )"
-
-   if [ -n "${cache_dirs}" ]; then
-      printf '%s\n' \
-        "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains cache directories. Found: '${cache_dirs}'"
+   if ! "${MYDIR}/dm-check-unicode"; then
+      printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains Unicode or is mislocated."
       exit 1
    fi
 
@@ -2815,6 +2819,40 @@ pkg_need_version_bump_do() {
 ##
 ## NOTE: When calling this directly, redirect STDERR to /dev/null with
 ## 2>/dev/null.
+## Archive a resolved per-.deb CycloneDX SBOM for every binary package of the current
+## repo, from the local reprepro index (see the dm-sbom-archive command). Called after
+## reprepro-add -- the index then carries the freshly built .debs -- and before
+## deb-cleanup. Local-only provenance; nothing is pushed.
+pkg_sbom_archive() {
+   local archive_dir repo_dir
+
+   ## Non-package repo (no debian/control): nothing to archive. Guard FIRST, before expanding
+   ## derivative_repository_name / HOME below -- under 'set -o nounset' an unset
+   ## derivative_repository_name would otherwise abort the whole shell instead of no-op'ing.
+   [ -f debian/control ] || return 0
+
+   ## debsbom is deliberately NOT a hard Depends of developer-meta-files: it ships
+   ## only in trixie-backports/sid and is unsatisfiable on the trixie-only build host
+   ## (test_dmf_debsbom_not_hard_depends enforces this). The resolved SBOM archive is
+   ## best-effort LOCAL provenance, so a build host without debsbom must SKIP it with a
+   ## notice -- never let 'debsbom generate' abort packaging under errexit before
+   ## deb-cleanup. A maintainer running dm-sbom-archive directly still fails loud.
+   if ! has debsbom; then
+      true "INFO: ${FUNCNAME[0]}: debsbom not installed; skipping resolved SBOM archive (local provenance only)."
+      return 0
+   fi
+
+   archive_dir="${dist_sbom_archive_dir:-${HOME}/sourcesown/dist-sbom}"
+   ## Authoritative local-repo path. help-steps/misc-helpers.bsh computes
+   ## dist_apt_repository_folder = apt_repo_output_base/aptrepo_local/<repo>; for the 'local'
+   ## codename apt_repo_output_base IS local_apt_repository_base (default /srv/derivative-maker,
+   ## variables.d/05_load-config.bsh). Prefer the exported value when the full dm env set it,
+   ## else reconstruct it with the same default reprepro-add itself used.
+   repo_dir="${dist_apt_repository_folder:-${local_apt_repository_base:-/srv/derivative-maker${dist_build_slot:+/${dist_build_slot}}}/aptrepo_local/${derivative_repository_name}}"
+
+   "${MYDIR}/dm-sbom-archive" "${repo_dir}" "${archive_dir}" "${derivative_repository_name}"
+}
+
 pkg_need_version_bump_and_pkg_build_and_reprepro_add() {
    repo_skip 'derivative-maker' || return 0
 
@@ -2874,6 +2912,11 @@ pkg_need_version_bump_and_pkg_build_and_reprepro_add() {
    dry_run_or_run genmkfile deb-pkg
    dry_run_or_run genmkfile reprepro-remove
    dry_run_or_run genmkfile reprepro-add
+   ## Archive the resolved per-.deb SBOM while the .debs are still in the reprepro index,
+   ## before deb-cleanup prunes the dist folder. Wrapped as one unit: under --dry-run
+   ## reprepro-add populated no repo, so the whole hook is a no-op WOULD -- and the body's
+   ## nounset-sensitive ${derivative_repository_name} expansion never runs.
+   dry_run_or_run pkg_sbom_archive
    dry_run_or_run genmkfile deb-cleanup
 
    return 0
@@ -3327,7 +3370,7 @@ declare -A -g merge_file_reset_list=()
 post_run_hook_list=( 'wait_for_git_processes' )
 
 ## Initialization and launch
-check_prerequisites
+check_prerequisites "$@"
 prepare_system
 show_debug_variable_info
 main "$@"

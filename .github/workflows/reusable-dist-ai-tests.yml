@@ -102,9 +102,12 @@ jobs:
       ## NOT seccomp=unconfined: SYS_ADMIN already allowlists unshare in Docker's
       ## default seccomp, and the GHA runner's bwrap/userns block is the kernel's
       ## apparmor_restrict_unprivileged_userns LSM (seccomp cannot touch it), so it
-      ## would only add escape surface for no benefit. bwrap/userns suites are
-      ## CI-infra-impossible here and SkipTest. (A sandbox-docker repro that showed
-      ## seccomp unblocking pivot_root does NOT reflect the GHA runner's LSM.)
+      ## would only add escape surface for no benefit. The GHA host blocks
+      ## UNPRIVILEGED userns (this suite runs as uid != 0) and the container cannot
+      ## clear that host sysctl -- so userns-marked pytest tests SKIP here and run
+      ## in the dedicated 'userns-tests' bare-runner job below, which relaxes it.
+      ## bwrap shell suites that need it remain SkipTest for now. (A sandbox-docker
+      ## repro that showed seccomp unblocking pivot_root does NOT reflect the LSM.)
       ##
       ## Scope: the fork-PR guard below means only same-repo code reaches
       ## this job, so no untrusted contributor payload runs with it.
@@ -138,7 +141,7 @@ jobs:
 
       - name: Checkout component (code under test)
         ## https://github.com/actions/checkout/releases/tag/v6.0.2
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           path: component
           persist-credentials: false
@@ -149,7 +152,7 @@ jobs:
         uses: org-ai-assisted/developer-meta-files/.github/actions/resolve-companion-ref@master
 
       - name: Checkout dist-ai (test suites)
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: org-ai-assisted/dist-ai
           ## Explicit input wins; otherwise the resolved ref -- the component's
@@ -207,7 +210,7 @@ jobs:
 
       - name: Checkout helper-scripts (for suites that drive its tools)
         if: steps.cfg.outputs.helper_scripts == 'true'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: org-ai-assisted/helper-scripts
           ref: ${{ steps.resolve_helper_scripts.outputs.ref }}
@@ -229,7 +232,7 @@ jobs:
         ## wired when it never ran. Opt-in per repo via .github/dm-consumer.yml
         ## (dist-ai-tests.terminal-poc-corpus: true) so the clone is not imposed on
         ## every consumer. Sibling dir, matching component/ and dist-ai/ above.
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: secure-terminal/terminal-poc-corpus
           ref: master
@@ -243,12 +246,24 @@ jobs:
         ## component suites (e.g. codepoint-neutralizer-test). Opt-in per repo via
         ## .github/dm-consumer.yml (dist-ai-tests.secure-terminal: true) so the clone
         ## is not imposed on every consumer. Sibling dir, matching component/ above.
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: org-ai-assisted/secure-terminal
           ref: master
           path: secure-terminal
           persist-credentials: false
+
+      - name: Enable trixie-backports (opt-in, for backports-only test deps)
+        if: steps.cfg.outputs.apt_backports == 'true'
+        ## A suite whose required tool ships only in trixie-backports (e.g. debsbom)
+        ## opts in via dm-consumer.yml 'apt-backports: true'. backports is NotAutomatic,
+        ## so only an explicitly-named backports-only package installs from it; the
+        ## test-deps step below names it, its dependencies still resolve from main.
+        run: |
+          printf '%s\n' \
+            'deb http://deb.debian.org/debian trixie-backports main' \
+            > /etc/apt/sources.list.d/trixie-backports.list
+          apt-get update --quiet
 
       - name: Install test dependencies (apt only)
         env:
@@ -334,3 +349,44 @@ jobs:
             --row "outcome=${JOB_STATUS}" \
             --row "component=${COMPONENT}" \
             --row "categories=${CATEGORIES}"
+
+  userns-tests:
+    name: userns tests (bare runner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    ## Unprivileged user namespaces: the hardened dist-ai container runs the suite
+    ## as uid != 0, and the GHA host's apparmor_restrict_unprivileged_userns LSM
+    ## blocks unprivileged userns -- a host sysctl the container cannot clear. So
+    ## userns-marked tests (pytest -m userns) run HERE on the bare runner, which
+    ## CAN relax that sysctl. dist-ai/ci/dist-ai-userns-lane.sh owns the logic;
+    ## this job is a thin caller (a component with no userns test is a no-op).
+    ## Same owner + fork-PR guard as the container job.
+    if: >-
+      vars.CI_ENABLED_ORG_AI_ASSISTED == 'true'
+      && (github.event.pull_request.head.repo.full_name == github.repository || !startsWith(github.event_name, 'pull_request'))
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve dist-ai ref (companion branch, else master)
+        id: resolve_dist_ai
+        if: inputs.dist-ai-ref == ''
+        uses: org-ai-assisted/developer-meta-files/.github/actions/resolve-companion-ref@master
+
+      - name: Checkout dist-ai (test suites)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: org-ai-assisted/dist-ai
+          ref: ${{ inputs.dist-ai-ref || steps.resolve_dist_ai.outputs.ref }}
+          path: dist-ai
+          persist-credentials: false
+
+      - name: Run userns-marked tests (bare runner, apparmor sysctl relaxed)
+        ## A dist-ai ref predating the lane (master before this lands, or an old
+        ## pinned dist-ai-ref) ships neither the script nor any userns-marked test,
+        ## so its absence is a clean no-op, not a 127.
+        run: |
+          if [ -x dist-ai/ci/dist-ai-userns-lane.sh ]; then
+            dist-ai/ci/dist-ai-userns-lane.sh
+          else
+            echo "dist-ai ref lacks ci/dist-ai-userns-lane.sh (predates the lane); skipping."
+          fi

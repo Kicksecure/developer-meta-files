@@ -80,23 +80,25 @@ jobs:
       ## standalone here; the component is checked out under 'component/'.
       DIST_INSTALLER_CLI_STANDALONE: component/${{ inputs.standalone-path }}
     steps:
-      ## git is needed only for the companion-ref resolution below (actions/checkout
-      ## itself falls back to the REST API in a git-less container). Bare distro
-      ## images vary, so ensure it across apt and dnf before resolving.
-      - name: Ensure git for ref resolution
+      ## git is needed for the companion-ref resolution below and for
+      ## actions/checkout's HTTPS fetch. That fetch verifies github.com's cert, so
+      ## the CA bundle must be present: apt --no-install-recommends skips
+      ## ca-certificates (a git Recommends), which breaks TLS on bare Debian /
+      ## Ubuntu / Kali images ("server certificate verification failed. CAfile:
+      ## none"). Ensure both explicitly across apt and dnf; idempotent where they
+      ## are already installed (Fedora / Mint).
+      - name: Ensure git and CA certificates for ref resolution
         run: |
-          if command -v git >/dev/null 2>&1; then
-            true
-          elif command -v apt-get >/dev/null 2>&1; then
+          if command -v apt-get >/dev/null 2>&1; then
             apt-get update --quiet
-            apt-get install --yes --no-install-recommends git
+            apt-get install --yes --no-install-recommends git ca-certificates
           elif command -v dnf >/dev/null 2>&1; then
-            dnf install --assumeyes git
+            dnf install --assumeyes git ca-certificates
           fi
 
       - name: Checkout component (code under test)
         ## https://github.com/actions/checkout/releases/tag/v6.0.2
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           path: component
           persist-credentials: false
@@ -107,7 +109,7 @@ jobs:
         uses: org-ai-assisted/developer-meta-files/.github/actions/resolve-companion-ref@master
 
       - name: Checkout dist-ai (build + setup scripts)
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: org-ai-assisted/dist-ai
           ref: ${{ inputs.dist-ai-ref || steps.resolve_dist_ai.outputs.ref }}
