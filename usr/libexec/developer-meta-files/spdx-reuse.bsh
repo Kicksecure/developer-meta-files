@@ -35,10 +35,9 @@ spdx_reuse_file_has_kicksecure_header() {
    grep --quiet -F -- 'See the file COPYING for copying conditions.' "${1}" 2>/dev/null
 }
 
-## Echo a string with the leading DEP5 year list stripped, exposing the first holder.
-## "2012 - 2025 troubadour <x>" -> "troubadour <x>"; "2012, 2013 Foo" -> "Foo".
-## Commas BETWEEN years are part of the year list, so they are consumed here; a comma
-## that SURVIVES therefore sits after holder text (it separates multiple holders).
+## Echo a string with leading year information stripped.
+## "2012 - 2025 troubadour <x>" -> "troubadour <x>".
+## "2024, 2025, 2026 User Name, Other User" -> "User Name, Other User"
 spdx_reuse_strip_leading_years() {
    local val
    val="${1}"
@@ -139,26 +138,19 @@ spdx_reuse_fix_dep5_copyright() {
       case "${line}" in
          "${marker}"*)
             rest="${line#"${marker}"}"
-            ## Drop the leading year list to expose the first holder. A comma surviving in
-            ## the probe sits AFTER holder text, so it separates multiple holders -- a comma
-            ## merely between years (e.g. "2012, 2013 ENCRYPTED SUPPORT LLC") is consumed and
-            ## does NOT count as multi-holder.
             probe="$(spdx_reuse_strip_leading_years "${rest}")"
             case "${probe}" in
                *,*)
-                  ## Genuine multi-holder field, one of them the company: collapsing to the
-                  ## company alone would DROP the co-holders (e.g. "2020 Alice, 2026 ENCRYPTED
-                  ## SUPPORT LLC" would lose Alice). Keep the field (leading years stripped)
-                  ## and flag it for manual review rather than discard attribution.
+                  ## Field contains multiple copyright holders.
                   printf '%s\n' "${marker}${probe}"
-                  printf '%s\n' "INFO: spdx_reuse_fix_dep5_copyright: '${file}' has a multi-holder 'Copyright:' field; company not auto-normalized, review by hand: ${line}" >&2
+                  printf '%s\n' "INFO: spdx_reuse_fix_dep5_copyright: '${file}' has a multi-holder 'Copyright:' field. Company not auto-normalized, review by hand: ${line}" >&2
                   ;;
                "${spdx_reuse_holder}"*)
-                  ## Sole holder is the company: normalize to the company + canonical email.
+                  ## Sole holder is the company.
                   printf '%s\n' "${marker}${spdx_reuse_holder} <${email}>"
                   ;;
                *)
-                  ## Sole non-company holder: drop leading years, keep the holder.
+                  ## Sole holder is not the company.
                   printf '%s\n' "${marker}${probe}"
                   ;;
             esac

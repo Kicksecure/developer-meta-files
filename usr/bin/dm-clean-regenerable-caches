@@ -3,18 +3,8 @@
 ## Copyright (C) 2026 - 2026 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
 ## See the file COPYING for copying conditions.
 
-## Remove regenerable Python tool caches (__pycache__, .mypy_cache,
-## .pytest_cache) that local test/mypy runs leave in the source tree. They are
-## pure regenerable residue and must never reach a packaging step or a content
-## check -- leaving them to FATAL every run would force a manual pre-clean, a
-## step easy to forget.
-##
-## Safe by construction:
-## - Removes ONLY a cache dir that holds zero git-tracked files (untracked
-##   residue). A cache dir containing a tracked file is a real surprise: it is
-##   reported as FATAL and never deleted.
-## - '--dry-run' reports what would be removed and mutates nothing.
-## - Uses safe-rm, never bare rm.
+## Remove regenerable Python tool caches that local test/mypy runs leave in the
+## source tree.
 ##
 ## Usage: dm-clean-regenerable-caches [--dry-run] -- <source-tree-dir>
 
@@ -59,47 +49,33 @@ if [ ! -d "${source_tree_dir}" ]; then
   exit 2
 fi
 
-cache_list="$(mktemp)"
-# shellcheck disable=SC2317  # reached only via the EXIT trap
+cache_list_file="$(mktemp)"
+# shellcheck disable=SC2317
 clean_caches_cleanup() {
-  safe-rm --force -- "${cache_list}"
+  safe-rm --force -- "${cache_list_file}"
 }
 trap clean_caches_cleanup EXIT
 
-## NUL-delimited discovery. A cache path may legitimately contain a newline, so
-## reading it through a scalar + line split would truncate the name and could then
-## match an unrelated prefix (e.g. deleting 'scratch' for a cache at
-## $'scratch\nx/__pycache__'). A bash scalar cannot hold NUL either, so stream
-## 'find -print0' to a file. A find failure propagates instead of silently
-## proceeding on partial output.
 if ! find "${source_tree_dir}" \
-    -not -ipath '*/.git/*' \
-    -type d \
-    \( \
-    -name '.pytest_cache' -o \
-    -name '.mypy_cache'   -o \
-    -name '__pycache__' \
-    \) \
-    -print0 > "${cache_list}"; then
+  -not -ipath '*/.git/*' \
+  -type d \
+  \( -name '.pytest_cache' -o \
+    -name '.mypy_cache' -o \
+    -name '__pycache__' \) \
+  -print0 > "${cache_list_file}"; then
   printf '%s\n' "$0: ERROR: cache discovery (find) failed under '${source_tree_dir}'." >&2
   exit 1
 fi
 
-surprise_cache_dirs=''
+surprise_cache_dir_list=''
 
 while IFS= read -r -d '' cache_dir; do
-  ## 'git -C' resolves the enclosing repo (submodule-aware); pathspec '.' limits
-  ## the listing to this dir. REQUIRE the query to SUCCEED: git refuses on dubious
-  ## ownership or a non-repo, and swallowing that into an empty listing would
-  ## authorize deleting a dir whose contents were never actually verified. Only a
-  ## SUCCESSFUL empty listing authorizes cleanup; a failure or a non-empty listing
-  ## is a surprise that is reported, never deleted.
   if ! cache_tracked="$(git -C "${cache_dir}" ls-files -- . 2>/dev/null)"; then
-    surprise_cache_dirs+="${cache_dir} (git query failed)"$'\n'
+    surprise_cache_dir_list+="${cache_dir} (git query failed)"$'\n'
     continue
   fi
   if [ -n "${cache_tracked}" ]; then
-    surprise_cache_dirs+="${cache_dir}"$'\n'
+    surprise_cache_dir_list+="${cache_dir}"$'\n'
     continue
   fi
   if [ "${dry_run}" = 'true' ]; then
@@ -107,10 +83,10 @@ while IFS= read -r -d '' cache_dir; do
   else
     safe-rm --recursive --force -- "${cache_dir}"
   fi
-done < "${cache_list}"
+done < "${cache_list_file}"
 
-if [ -n "${surprise_cache_dirs}" ]; then
-  printf '%s\n' "$0: ERROR: cache directories contain git-tracked files or the git query failed (refusing to auto-remove): '${surprise_cache_dirs}'" >&2
+if [ -n "${surprise_cache_dir_list}" ]; then
+  printf '%s\n' "$0: ERROR: some cache directories contain git-tracked files or a git query failed (refusing to auto-remove): '${surprise_cache_dir_list}'" >&2
   exit 1
 fi
 

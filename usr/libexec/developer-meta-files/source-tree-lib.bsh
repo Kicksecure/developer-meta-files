@@ -32,8 +32,9 @@ derivative_maker_source_tree_resolve() {
       fi
    fi
 
+   ## FIXME: Remove DERIVATIVE_MAKER_ROOT or document why it and
+   ## source_code_folder_dist might reasonably be set to two different values.
    if [ -n "${DERIVATIVE_MAKER_ROOT:-}" ]; then
-      ## Explicit operator override wins over the canonical source variable.
       derivative_maker_source_code_dir="${DERIVATIVE_MAKER_ROOT}"
    elif [ -n "${source_code_folder_dist:-}" ]; then
       derivative_maker_source_code_dir="${source_code_folder_dist}"
