@@ -49,7 +49,7 @@ whitelist_list=(
 find_git_symlinks_maybe() {
    local git_ls_files_stage git_index_meta git_symlink_path
 
-   if [ "${#git_symlink_paths[@]}" -ne 0 ]; then
+   if [ -v 'git_symlink_paths' ] && [ "${#git_symlink_paths[@]}" -ne 0 ]; then
       return 0;
    fi
 
