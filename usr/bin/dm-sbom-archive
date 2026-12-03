@@ -1,0 +1,331 @@
+#!/bin/bash -e
+
+## SPDX-FileCopyrightText: ENCRYPTED SUPPORT LLC <adrelanos@kicksecure.com>
+## SPDX-License-Identifier: AGPL-3.0-or-later
+
+## AI-Assisted
+
+## Generates SBOMs for built binary packages.
+
+## provides was_executed
+# shellcheck source=../../../helper-scripts/usr/libexec/helper-scripts/check_runtime.bsh
+source "${HELPER_SCRIPTS_PATH:-}"/usr/libexec/helper-scripts/check_runtime.bsh || true
+if ! declare -F was_executed >/dev/null; then
+  printf '%s\n' "$0: ERROR: cannot source check_runtime.bsh!" >&2
+  exit 1
+fi
+
+## Generates a mimic of /var/lib/apt/lists for debsbom to use as its source.
+sbom_archive_apt_root() {
+  local repo_dir="$1"
+  local codename="$2"
+  local root_dir="$3"
+
+  ## repo_dir must be a non-empty, absolute, existing directory.
+  if [ -z "${repo_dir}" ]; then
+    return 1
+  fi
+  if [[ "${repo_dir}" != /* ]]; then
+    repo_dir="${PWD}/${repo_dir}"
+  fi
+  [ -d "${repo_dir}" ] || return 1
+
+  local lists_dir="${root_dir}/var/lib/apt/lists"
+  mkdir --parents -- "${lists_dir}" || return 1
+  ln --symbolic --force -- \
+    "${repo_dir}/dists/${codename}/Release" \
+    "${lists_dir}/${codename}_Release" || return 1
+
+  local packages_file link_suffix
+  for packages_file in "${repo_dir}/dists/${codename}"/*/binary-*/Packages; do
+    [ -f "${packages_file}" ] || continue
+    ## whonix/dists/local/main/binary-amd64/Packages
+    ## -> local_main_binary-amd64_Packages.
+    link_suffix="${packages_file#"${repo_dir}/dists/${codename}/"}"
+    link_suffix="${link_suffix//\//_}"
+    ln --symbolic --force -- \
+      "${packages_file}" "${lists_dir}/${codename}_${link_suffix}" \
+      || return 1
+  done
+}
+
+## Generates a deterministic serial number for the SBOM based on package
+## metadata.
+sbom_archive_serial() {
+  uuidgen --sha1 --namespace @url --name "deb/$1/$2/$3"
+}
+
+## Gets the codename of the distro release whose packages are in the specified
+## repo. Only a single codename is expected.
+sbom_archive_codename() {
+  local repo_dir="$1"
+  local dir count=0 codename=''
+  for dir in "${repo_dir}"/dists/*/; do
+    [ -d "${dir}" ] || continue
+    codename="$(basename -- "${dir}")"
+    count=$(( count + 1 ))
+  done
+  if [ "${count}" -ne 1 ]; then
+    printf '%s\n' "ERROR: sbom_archive_codename: expected one codename under '${repo_dir}/dists', found ${count}." >&2
+    return 1
+  fi
+  printf '%s\n' "${codename}"
+}
+
+## Determines if the specified binary package is present in the repository.
+sbom_archive_present() {
+  local repo_dir="$1"
+  local codename="$2"
+  local package_name="$3"
+  local package_version="$4"
+  local package_arch="$5"
+
+  local packages_file match_count grep_dctrl_rc total_match_count=0
+  for packages_file in "${repo_dir}/dists/${codename}"/*/binary-*/Packages; do
+    [ -f "${packages_file}" ] || continue
+    grep_dctrl_rc=0
+    match_count="$(grep-dctrl \
+      --exact-match --field=Package "${package_name}" \
+      --and --exact-match --field=Version "${package_version}" \
+      --and --exact-match --field=Architecture "${package_arch}" \
+      --count "${packages_file}")" || grep_dctrl_rc=$?
+    if [ "${grep_dctrl_rc}" -ge 2 ]; then
+      printf '%s\n' "ERROR: sbom_archive_present: grep-dctrl failed (exit ${grep_dctrl_rc}) reading '${packages_file}'." >&2
+      return 2
+    fi
+    total_match_count=$(( total_match_count + match_count ))
+  done
+  [ "${total_match_count}" -gt 0 ]
+}
+
+## Archive one binary package's SBOM if it is in the repo for this arch.
+sbom_archive_if_present() {
+  local repo_dir="$1"
+  local codename="$2"
+  local package_name="$3"
+  local package_version="$4"
+  local package_arch="$5"
+  local distro_arch="$6"
+  local source_date_epoch="$7"
+  local archive_dir="$8"
+
+  local present_status=0
+  sbom_archive_present \
+    "${repo_dir}" "${codename}" "${package_name}" "${package_version}" \
+    "${package_arch}" || present_status=$?
+  case "${present_status}" in
+    0)
+      ;;
+    1)
+      printf '%s\n' "INFO: sbom_archive_if_present: '${package_name}' ${package_version} ${package_arch} not in the repo, skipping."
+      return 0
+      ;;
+    *)
+      printf '%s\n' "ERROR: sbom_archive_if_present: repo lookup failed for '${package_name}' ${package_version} ${package_arch}." >&2
+      return 1
+      ;;
+  esac
+  sbom_archive_one \
+    "${repo_dir}" "${codename}" "${package_name}" "${package_version}" \
+    "${package_arch}" "${distro_arch}" "${source_date_epoch}" \
+    "${archive_dir}" >/dev/null
+}
+
+## Generate and write the SBOM for one binary package.
+## package_arch is the package's own Architecture ('all' or e.g. 'amd64').
+## distro_arch is the architecture of the OS packages the package was built
+## alongside (this will NOT be the same as the build machine's architecture in
+## the case of cross builds!).
+sbom_archive_one() {
+  local repo_dir="$1"
+  local codename="$2"
+  local package_name="$3"
+  local package_version="$4"
+  local package_arch="$5"
+  local distro_arch="$6"
+  local source_date_epoch="$7"
+  local archive_dir="$8"
+
+  local root_dir serial timestamp out stage_dir stage_out rc message
+
+  if [ -z "${archive_dir}" ]; then
+    printf '%s\n' "ERROR: sbom_archive_one: archive dir is empty." >&2
+    return 1
+  fi
+  if [[ "${archive_dir}" != /* ]]; then
+    archive_dir="${PWD}/${archive_dir}"
+  fi
+  if ! mkdir --parents -- "${archive_dir}"; then
+    printf '%s\n' "ERROR: sbom_archive_one: cannot create archive dir '${archive_dir}'." >&2
+    return 1
+  fi
+
+  serial="$(sbom_archive_serial "${package_name}" "${package_version}" \
+    "${package_arch}")"
+  timestamp="$(date --utc --date="@${source_date_epoch}" +%Y-%m-%dT%H:%M:%SZ)"
+
+  ## Epoch is stripped from version so the filename is identical to that of
+  ## the .deb except for the extension.
+  out="${archive_dir}/${package_name}_${package_version##*:}_${package_arch}.cdx.json"
+  if ! stage_dir="$(mktemp --directory --tmpdir="${archive_dir}" \
+    -- .dm-sbom-stage.XXXXXXXX)"; then
+    printf '%s\n' "ERROR: sbom_archive_one: cannot create staging dir under '${archive_dir}'." >&2
+    return 1
+  fi
+  root_dir="${stage_dir}/aptroot"
+  stage_out="${stage_dir}/sbom.cdx.json"
+
+  rc=0
+  message=""
+
+  # shellcheck disable=SC2043
+  for _ in 1; do
+    mkdir --parents -- "${root_dir}" || {
+      rc=1
+      message="cannot create apt-root staging dir for '${package_name} ${package_version} ${package_arch}'"
+      break
+    }
+
+    sbom_archive_apt_root "${repo_dir}" "${codename}" "${root_dir}" || {
+      rc=1
+      message="apt-root build failed for '${package_name} ${package_version} ${package_arch}'"
+      break
+    }
+
+    printf '%s\n' "${package_name} ${package_version} ${package_arch}" \
+      | debsbom generate \
+      --from-pkglist \
+      --root "${root_dir}" \
+      --sbom-type cdx \
+      --cdx-serialnumber "${serial}" \
+      --timestamp "${timestamp}" \
+      --distro-arch "${distro_arch}" \
+      --out "${stage_out%.cdx.json}" || {
+      rc=1
+      message="debsbom generate failed for '${package_name} ${package_version} ${package_arch}'"
+      break
+    }
+
+    jq --exit-status \
+      '[.components[]? | select((.hashes // []) | length > 0)] | length > 0' \
+      "${stage_out}" >/dev/null || {
+      rc=1
+      message="'${package_name} ${package_version} ${package_arch}' did not resolve in the reprepro index, unresolved SBOM discarded"
+      break
+    }
+
+    mv --force --no-target-directory -- "${stage_out}" "${out}" || {
+      rc=1
+      message="could not publish the SBOM to '${out}' (a non-regular file may already be there)"
+      break
+    }
+  done
+
+  safe-rm --recursive --force -- "${stage_dir}"
+
+  if [ "${rc}" -ne 0 ]; then
+    printf '%s\n' "ERROR: sbom_archive_one: ${message}." >&2
+    return "${rc}"
+  fi
+  printf '%s\n' "${out}"
+}
+
+## Commit the archive to its local git repo.
+sbom_archive_commit() {
+  local archive_dir="$1"
+  local message="$2"
+
+  mkdir --parents -- "${archive_dir}"
+  if [ ! -d "${archive_dir}/.git" ]; then
+    git -C "${archive_dir}" init --quiet
+  fi
+  local gitignore="${archive_dir}/.gitignore"
+  if [ -L "${gitignore}" ]; then
+    printf '%s\n' "ERROR: sbom_archive_commit: '${gitignore}' is a symlink; refusing to write." >&2
+    return 1
+  fi
+  append-once "${gitignore}" '.dm-sbom-stage.*'
+  git -C "${archive_dir}" add --all
+  if git -C "${archive_dir}" diff --cached --quiet; then
+    return 0
+  fi
+  git -C "${archive_dir}" \
+    -c "user.name=${DEBFULLNAME:-derivative-maker}" \
+    -c "user.email=${DEBEMAIL:-dm@local}" \
+    commit --quiet --message "${message}"
+}
+
+## Archive every binary package of the package in the current directory, then
+## commit.
+sbom_archive_run() {
+  local repo_dir="$1"
+  local archive_dir="$2"
+  local src_package_name="$3"
+
+  local control_file='debian/control'
+  [ -f "${control_file}" ] || return 0
+
+  if [ ! -d "${repo_dir}/dists" ]; then
+    printf '%s\n' "ERROR: sbom_archive_run: reprepro repo not found at '${repo_dir}'." >&2
+    return 1
+  fi
+
+  local codename native_arch package_version source_date_epoch arch_list_str
+  codename="$(sbom_archive_codename "${repo_dir}")"
+  native_arch="$(dpkg --print-architecture)"
+  package_version="$(dpkg-parsechangelog --show-field Version)"
+  source_date_epoch="$(dpkg-parsechangelog --show-field Timestamp)"
+  arch_list_str="${make_cross_build_platform_list:-${native_arch}}"
+
+  local stanza_list_str line package_name binary_architecture build_arch
+  stanza_list_str="$(grep-dctrl --show-field=Package,Architecture '' \
+    "${control_file}")"
+  package_name=""
+  binary_architecture=""
+  while IFS= read -r line; do
+    case "${line}" in
+      "Package: "*)
+        package_name="${line#Package: }"
+        ;;
+      "Architecture: "*)
+        binary_architecture="${line#Architecture: }"
+        if [ "${binary_architecture}" = "all" ]; then
+          sbom_archive_if_present \
+            "${repo_dir}" "${codename}" "${package_name}" \
+            "${package_version}" all "${native_arch}" "${source_date_epoch}" \
+            "${archive_dir}"
+        else
+          for build_arch in ${arch_list_str}; do
+            sbom_archive_if_present \
+              "${repo_dir}" "${codename}" "${package_name}" \
+              "${package_version}" "${build_arch}" "${build_arch}" \
+              "${source_date_epoch}" "${archive_dir}"
+          done
+        fi
+        ;;
+    esac
+  done <<< "${stanza_list_str}"
+
+  sbom_archive_commit "${archive_dir}" \
+    "sbom: ${src_package_name} ${package_version}"
+}
+
+main() {
+  set -o errexit
+  set -o nounset
+  set -o pipefail
+  set -o errtrace
+  shopt -s inherit_errexit
+  shopt -s shift_verbose
+  export LC_ALL=C
+
+  if [ "$#" -ne 3 ]; then
+    printf '%s\n' "Usage: ${0##*/} <repo_dir> <archive_dir> <src_package_name>" >&2
+    exit 1
+  fi
+  sbom_archive_run "$@"
+}
+
+if was_executed "${BASH_SOURCE[0]}"; then
+  main "$@"
+fi

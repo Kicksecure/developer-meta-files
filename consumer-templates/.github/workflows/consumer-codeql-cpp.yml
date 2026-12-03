@@ -41,10 +41,12 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  ## Cancel only superseded PR runs. A push to master must run to
-  ## completion so the lane reports a real pass/fail: on a fast-moving,
-  ## multi-session master 'true' cancels every master run before it
-  ## finishes, leaving the lane perpetually 'cancelled' (no signal).
+  ## Cancel only superseded PR runs. For a push to master 'false' protects the
+  ## in-progress run so the lane reports a real pass/fail; 'true' would let a
+  ## newer push cancel the running master scan, leaving the lane perpetually
+  ## 'cancelled' on a fast-moving, multi-session master. GitHub may still cancel
+  ## a superseded pending run (the newest queued run wins) -- harmless, the
+  ## in-progress run already produced the signal.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

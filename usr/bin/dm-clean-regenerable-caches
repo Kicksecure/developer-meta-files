@@ -1,0 +1,93 @@
+#!/bin/bash
+
+## Copyright (C) 2026 - 2026 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
+## See the file COPYING for copying conditions.
+
+## Remove regenerable Python tool caches that local test/mypy runs leave in the
+## source tree.
+##
+## Usage: dm-clean-regenerable-caches [--dry-run] -- <source-tree-dir>
+
+set -o errexit
+set -o nounset
+set -o pipefail
+set -o errtrace
+shopt -s inherit_errexit
+shopt -s shift_verbose
+export LC_ALL=C
+
+dry_run='false'
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run)
+      dry_run='true'
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      printf '%s\n' "$0: ERROR: unknown option '$1'." >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$#" -ne 1 ]; then
+  printf '%s\n' "$0: ERROR: usage: $0 [--dry-run] -- <source-tree-dir>" >&2
+  exit 2
+fi
+
+source_tree_dir="$1"
+
+if [ ! -d "${source_tree_dir}" ]; then
+  printf '%s\n' "$0: ERROR: '${source_tree_dir}' does not exist or is not a directory." >&2
+  exit 2
+fi
+
+cache_list_file="$(mktemp)"
+# shellcheck disable=SC2317
+clean_caches_cleanup() {
+  safe-rm --force -- "${cache_list_file}"
+}
+trap clean_caches_cleanup EXIT
+
+if ! find "${source_tree_dir}" \
+  -not -ipath '*/.git/*' \
+  -type d \
+  \( -name '.pytest_cache' -o \
+    -name '.mypy_cache' -o \
+    -name '__pycache__' \) \
+  -print0 > "${cache_list_file}"; then
+  printf '%s\n' "$0: ERROR: cache discovery (find) failed under '${source_tree_dir}'." >&2
+  exit 1
+fi
+
+surprise_cache_dir_list=''
+
+while IFS= read -r -d '' cache_dir; do
+  if ! cache_tracked="$(git -C "${cache_dir}" ls-files -- . 2>/dev/null)"; then
+    surprise_cache_dir_list+="${cache_dir} (git query failed)"$'\n'
+    continue
+  fi
+  if [ -n "${cache_tracked}" ]; then
+    surprise_cache_dir_list+="${cache_dir}"$'\n'
+    continue
+  fi
+  if [ "${dry_run}" = 'true' ]; then
+    printf '%s\n' "INFO: --dry-run: would remove regenerable cache dir: '${cache_dir}'"
+  else
+    safe-rm --recursive --force -- "${cache_dir}"
+  fi
+done < "${cache_list_file}"
+
+if [ -n "${surprise_cache_dir_list}" ]; then
+  printf '%s\n' "$0: ERROR: some cache directories contain git-tracked files or a git query failed (refusing to auto-remove): '${surprise_cache_dir_list}'" >&2
+  exit 1
+fi
+
+exit 0

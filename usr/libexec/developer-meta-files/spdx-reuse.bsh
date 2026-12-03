@@ -37,12 +37,13 @@ spdx_reuse_file_has_kicksecure_header() {
 
 ## Echo a string with leading year information stripped.
 ## "2012 - 2025 troubadour <x>" -> "troubadour <x>".
+## "2024, 2025, 2026 User Name, Other User" -> "User Name, Other User"
 spdx_reuse_strip_leading_years() {
    local val
    val="${1}"
    while [ -n "${val}" ]; do
       case "${val}" in
-         [0-9]* | ' '* | '-'*)
+         [0-9]* | ' '* | '-'* | ','*)
             val="${val#?}"
             ;;
          *)
@@ -127,7 +128,7 @@ spdx_reuse_is_uncommentable_data() {
 ## Drops years and normalizes the company email in debian/copyright
 ## 'Copyright:' fields.
 spdx_reuse_fix_dep5_copyright() {
-   local file email tmp line marker rest
+   local file email tmp line marker rest probe
    file="${1}"
    email="${2}"
    marker="Copyright: "
@@ -135,13 +136,24 @@ spdx_reuse_fix_dep5_copyright() {
    tmp="$(mktemp)"
    while IFS= read -r line || [ -n "${line}" ]; do
       case "${line}" in
-         "${marker}"*"${spdx_reuse_holder}"*)
-            printf '%s\n' "${marker}${spdx_reuse_holder} <${email}>"
-            ;;
          "${marker}"*)
             rest="${line#"${marker}"}"
-            rest="$(spdx_reuse_strip_leading_years "${rest}")"
-            printf '%s\n' "${marker}${rest}"
+            probe="$(spdx_reuse_strip_leading_years "${rest}")"
+            case "${probe}" in
+               *,*)
+                  ## Field contains multiple copyright holders.
+                  printf '%s\n' "${marker}${probe}"
+                  printf '%s\n' "INFO: spdx_reuse_fix_dep5_copyright: '${file}' has a multi-holder 'Copyright:' field. Company not auto-normalized, review by hand: ${line}" >&2
+                  ;;
+               "${spdx_reuse_holder}"*)
+                  ## Sole holder is the company.
+                  printf '%s\n' "${marker}${spdx_reuse_holder} <${email}>"
+                  ;;
+               *)
+                  ## Sole holder is not the company.
+                  printf '%s\n' "${marker}${probe}"
+                  ;;
+            esac
             ;;
          *)
             printf '%s\n' "${line}"
@@ -168,7 +180,8 @@ spdx_reuse_generate_toml() {
          '  "COPYING",' \
          '  "LICENSES/**",' \
          '  "debian/**",' \
-         '  "auto-generated-man-pages/**",'
+         '  "auto-generated-man-pages/**",' \
+         '  "usr/share/sbom/**",'
       for p in "${extra[@]}"; do
          [ -n "${p}" ] || continue
          p="${p//\\/\\\\}"

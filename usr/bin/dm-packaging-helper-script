@@ -59,7 +59,7 @@ DM_GITLAB_DEV=''
 ## BEGIN Initialization functions {
 
 check_prerequisites() {
-   local empty_directories cache_dirs
+   local empty_directories
 
    if ! test -d "${derivative_maker_source_code_dir}"; then
       printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' does not exist or is not a directory."
@@ -74,31 +74,22 @@ check_prerequisites() {
    fi
 
    test -x "${MYDIR}/dm-check-unicode"
+   test -x "${MYDIR}/dm-clean-regenerable-caches"
 
    has safe-rm
    has sq-git
    has append
    has overwrite
 
-   if ! "${MYDIR}/dm-check-unicode"; then
-      printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains Unicode or is mislocated."
-      exit 1
+   ## Clear regenerable tool caches before content checks.
+   if [ "${parsed_dry_run}" = 'true' ]; then
+      "${MYDIR}/dm-clean-regenerable-caches" --dry-run -- "${derivative_maker_source_code_dir}"
+   else
+      "${MYDIR}/dm-clean-regenerable-caches" -- "${derivative_maker_source_code_dir}"
    fi
 
-   cache_dirs="$(
-      find "${derivative_maker_source_code_dir}" \
-      -not -ipath '*/.git/*' \
-      -type d \
-      \( \
-      -name '.pytest_cache' -o \
-      -name '.mypy_cache'   -o \
-      -name '__pycache__' \
-      \)
-   )"
-
-   if [ -n "${cache_dirs}" ]; then
-      printf '%s\n' \
-        "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains cache directories. Found: '${cache_dirs}'"
+   if ! "${MYDIR}/dm-check-unicode"; then
+      printf '%s\n' "FATAL ERROR: derivative_maker_source_code_dir '${derivative_maker_source_code_dir}' contains Unicode or is mislocated."
       exit 1
    fi
 
@@ -2801,6 +2792,27 @@ pkg_need_version_bump_do() {
    return 0
 }
 
+## TODO REVIEW THIS FUNCTION
+## Archive a resolved per-.deb CycloneDX SBOM for every binary package of the current
+## repo, from the local reprepro index.
+pkg_sbom_archive() {
+   local archive_dir repo_dir
+
+   ## Non-package repos have no SBOM to archive.
+   [ -f debian/control ] || return 0
+
+   ## debsbom might legitimately be missing. This function is best-effort only.
+   if ! has debsbom; then
+      true "INFO: ${FUNCNAME[0]}: debsbom not installed; skipping resolved SBOM archive (local provenance only)."
+      return 0
+   fi
+
+   archive_dir="${dist_sbom_archive_dir:-${HOME}/sourcesown/dist-sbom}"
+   repo_dir="${dist_apt_repository_folder:-${local_apt_repository_base:-/srv/derivative-maker${dist_build_slot:+/${dist_build_slot}}}/aptrepo_local/${derivative_repository_name}}"
+
+   "${MYDIR}/dm-sbom-archive" "${repo_dir}" "${archive_dir}" "${derivative_repository_name}"
+}
+
 ## For all packages that have modifications since the last changelog bump:
 ##
 ## * Regenerates manpages
@@ -2872,6 +2884,7 @@ pkg_need_version_bump_and_pkg_build_and_reprepro_add() {
    dry_run_or_run genmkfile deb-pkg
    dry_run_or_run genmkfile reprepro-remove
    dry_run_or_run genmkfile reprepro-add
+   dry_run_or_run pkg_sbom_archive
    dry_run_or_run genmkfile deb-cleanup
 
    return 0
@@ -3197,7 +3210,6 @@ verify_release_tags() {
 main() {
    local post_run_hook repo_path
 
-   parse_args "$@"
    batch_meta_dry_run="${parsed_dry_run}"
    if [ "${batch_meta_dry_run}" = "true" ]; then
       ## function 'log_run' honors variable '$dry_run_skip_commands'
@@ -3325,6 +3337,7 @@ declare -A -g merge_file_reset_list=()
 post_run_hook_list=( 'wait_for_git_processes' )
 
 ## Initialization and launch
+parse_args "$@"
 check_prerequisites
 prepare_system
 show_debug_variable_info

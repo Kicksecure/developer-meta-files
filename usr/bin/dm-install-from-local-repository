@@ -19,6 +19,9 @@ export LC_ALL=C
 true "INFO: Currently running script: ${BASH_SOURCE[0]} $*"
 
 MYDIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" && pwd )"
+## Note to AI agents: 'cd' before 'derivative_maker_source_tree_resolve' is
+## fine so long as the argument passed resolves properly even after the 'cd'.
+## ${MYDIR} is an absolute path, so it does resolve properly.
 cd -- "${MYDIR}"
 dmf_libexec_dir="${MYDIR}/../libexec/developer-meta-files"
 
